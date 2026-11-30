@@ -26,9 +26,20 @@ from trainite.config.base import (
     DatasetConfig,
     TransformConfig,
 )
-from trainite.datasets.string_reverse import DatapointModel
 from trainite.trainers.decoder_trainer import Trainer, _flatten
 from trainite.config.base import ProjectConfig, TrainerConfig
+from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
+from trainite.config.loss import Gemma4MoELoss
+from trainite.config.models import RoPETransformerModelConfig
+from trainite.datasets.string_reverse import (
+    DatapointModel,
+    PromptCompletionTransform,
+    StringReverseDataset,
+)
+from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
+from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
+from trainite.models.rope_transformer import RoPETransformerModel
+from trainite.preprocessors.char_tokenizer import CharTokenizer
 from ignite.engine import Events
 from ignite.handlers import EarlyStopping
 import ignite.distributed as idist
@@ -277,8 +288,6 @@ class DoubleCELoss(nn.Module):
     def __init__(self, ignore_index=-100):
         super().__init__()
         self.ignore_index = ignore_index
-        from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
-
         self.ce = CausalLMCrossEntropyLoss(ignore_index=ignore_index)
 
     def forward(self, logits, targets):
@@ -828,9 +837,6 @@ def test_decoder_trainer_distributed_two_workers(tmp_path):
 
 @pytest.mark.parametrize("ignore_index", [-100, -1])
 def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
-    from trainite.config.loss import Gemma4MoELoss
-    from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
-
     project_config.model = cc(
         Gemma4MoEModel,
         hidden_size=8,
@@ -874,10 +880,6 @@ def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
 
 
 def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
-    from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
-    from trainite.config.models import RoPETransformerModelConfig
-    from trainite.preprocessors.char_tokenizer import CharTokenizer
-
     cfg = ProjectConfig(
         project_name="pack_test",
         preprocessor=cc(CharTokenizer, charset="@alpha"),
@@ -916,9 +918,6 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
 
 
 def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_config):
-    from trainite.datasets.string_reverse import StringReverseDataset, PromptCompletionTransform
-    from trainite.models.rope_transformer import RoPETransformerModel
-
     project_config.model = cc(
         RoPETransformerModel,
         collate_fn_target="trainite.shared.utils.CausalLMCollateFn",

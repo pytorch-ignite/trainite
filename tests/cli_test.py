@@ -5,12 +5,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 from unittest.mock import Mock
 
 import pytest
 import yaml
 
+from trainite.cli import init
 from trainite.cli.init import Init, init_project, generate_uv_project
+from trainite.cli.main import main
 from trainite.config.registry import (
     DATASET_SPECS,
     DEFAULT_DATASET,
@@ -33,8 +36,6 @@ def test_generated_pyproject_has_build_system() -> None:
 
 
 def test_interactive_defaults_are_explicit(monkeypatch):
-    from trainite.cli import init
-
     monkeypatch.setattr(
         init,
         "DATASET_CHOICES",
@@ -97,8 +98,6 @@ def test_default_constants_exist_in_registry():
 
 
 def test_primary_model_default_falls_back_when_default_not_selected(monkeypatch):
-    from trainite.cli import init
-
     monkeypatch.setattr(init, "DEFAULT_MODEL", "not-selected")
 
     captured = {}
@@ -360,10 +359,6 @@ def test_generated_project_is_runnable() -> None:
 
 
 def test_cli_main_routing(capsys):
-    from unittest import mock
-
-    from trainite.cli.main import main
-
     with pytest.raises(SystemExit) as exc_info:
         main(argv=[])
 
@@ -566,8 +561,6 @@ def test_primary_model_not_in_selection_raises_error():
 
 
 def test_interactive_run_name_uses_non_first_primary_model(monkeypatch):
-    from trainite.cli import init
-
     models = ("rope-transformer", "basic-transformer")
     monkeypatch.setattr(init, "_prompt_multi_choice", Mock(return_value=list(models)))
     monkeypatch.setattr(

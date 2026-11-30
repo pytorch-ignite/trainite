@@ -1,7 +1,10 @@
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+
 import pytest
+import torch
 import yaml
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,6 +20,7 @@ from trainite.config.base import (
     TrainerConfig,
 )
 from trainite.shared.utils import (
+    CausalLMCollateFn,
     create_accelerator,
     create_run_dir,
     get_target,
@@ -262,10 +266,6 @@ def test_loaded_list_config_can_be_dumped(tmp_path):
 
 @pytest.mark.parametrize("pack", [False, True])
 def test_causal_lm_collate_fn(pack):
-    from types import SimpleNamespace
-    import torch
-    from trainite.shared.utils import CausalLMCollateFn
-
     collate = CausalLMCollateFn(
         SimpleNamespace(pad_token_id=9), pack=pack, max_seq_len=10 if pack else None, ignore_index=-1
     )
@@ -309,10 +309,6 @@ def test_causal_lm_collate_fn(pack):
 
 
 def test_causal_lm_collate_fn_pack_rejects_oversized_item():
-    from types import SimpleNamespace
-    import torch
-    from trainite.shared.utils import CausalLMCollateFn
-
     collate = CausalLMCollateFn(SimpleNamespace(pad_token_id=0), pack=True, max_seq_len=3)
     item = SimpleNamespace(
         train_input_ids=torch.tensor([1, 2, 3, 4]),
