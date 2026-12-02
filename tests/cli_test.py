@@ -9,12 +9,15 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 from unittest.mock import Mock
 
 import pytest
 import yaml
 
+from trainite.cli import init
 from trainite.cli.init import Init, init_project, generate_uv_project
+from trainite.cli.main import main
 from trainite.config.registry import (
     DATASET_SPECS,
     DEFAULT_DATASET,
@@ -37,8 +40,6 @@ def test_generated_pyproject_has_build_system() -> None:
 
 
 def test_interactive_defaults_are_explicit(monkeypatch):
-    from trainite.cli import init
-
     monkeypatch.setattr(
         init,
         "DATASET_CHOICES",
@@ -101,8 +102,6 @@ def test_default_constants_exist_in_registry():
 
 
 def test_primary_model_default_falls_back_when_default_not_selected(monkeypatch):
-    from trainite.cli import init
-
     monkeypatch.setattr(init, "DEFAULT_MODEL", "not-selected")
 
     captured = {}
@@ -222,7 +221,7 @@ def test_init_generates_valid_project(models: list[str], dataset: str, trainer: 
         assert generated_config["project_name"] == project_dir.name
         assert generated_config["output"]["run_name"] == (f"{models[0]}__{dataset}".replace("-", "_"))
         assert generated_config["model"]["_target_"].startswith("models.")
-        assert generated_config["model"]["collate_fn_target"].startswith("models.")
+        assert generated_config["model"]["collate_fn_target"] == "utils.CausalLMCollateFn"
         loss_symbol = "GemmaMoECausalLMLoss" if models[0] == "gemma4-moe" else "CausalLMCrossEntropyLoss"
         assert generated_config["loss"]["_target_"] == f"models.{model_specs[0].name}.{loss_symbol}"
         assert not (project_dir / "losses").exists()
@@ -529,10 +528,6 @@ def test_generated_project_is_runnable(model: str, dataset: str, tmp_path: Path)
 
 
 def test_cli_main_routing(capsys):
-    from unittest import mock
-
-    from trainite.cli.main import main
-
     with pytest.raises(SystemExit) as exc_info:
         main(argv=[])
 
@@ -735,8 +730,6 @@ def test_primary_model_not_in_selection_raises_error():
 
 
 def test_interactive_run_name_uses_non_first_primary_model(monkeypatch):
-    from trainite.cli import init
-
     models = ("rope-transformer", "basic-transformer")
     monkeypatch.setattr(init, "_prompt_multi_choice", Mock(return_value=list(models)))
     monkeypatch.setattr(
@@ -774,7 +767,7 @@ def test_primary_model_drives_generated_config(tmp_path):
     # The primary model drives config.yaml and the run name even though it is
     # not first in the selection.
     assert "basic_transformer" in generated_config["model"]["_target_"]
-    assert "basic_transformer" in generated_config["model"]["collate_fn_target"]
+    assert generated_config["model"]["collate_fn_target"] == "utils.CausalLMCollateFn"
     assert generated_config["loss"]["_target_"] == "models.basic_transformer.CausalLMCrossEntropyLoss"
     assert generated_config["output"]["run_name"] == "basic_transformer__string_reverse"
 

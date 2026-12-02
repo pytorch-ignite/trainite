@@ -27,9 +27,20 @@ from trainite.config.base import (
     DatasetConfig,
     TransformConfig,
 )
-from trainite.datasets.string_reverse import DatapointModel
 from trainite.trainers.decoder_trainer import Trainer, _flatten
 from trainite.config.base import ProjectConfig, TrainerConfig
+from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
+from trainite.config.loss import Gemma4MoELoss
+from trainite.config.models import RoPETransformerModelConfig
+from trainite.datasets.string_reverse import (
+    DatapointModel,
+    PromptCompletionTransform,
+    StringReverseDataset,
+)
+from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
+from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
+from trainite.models.rope_transformer import RoPETransformerModel
+from trainite.preprocessors.char_tokenizer import CharTokenizer
 from ignite.engine import Events
 from ignite.handlers import EarlyStopping
 import ignite.distributed as idist
@@ -278,8 +289,6 @@ class DoubleCELoss(nn.Module):
     def __init__(self, ignore_index=-100):
         super().__init__()
         self.ignore_index = ignore_index
-        from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
-
         self.ce = CausalLMCrossEntropyLoss(ignore_index=ignore_index)
 
     def forward(self, logits, targets):
@@ -615,7 +624,7 @@ def test_setup_inference_and_log_success(project_config, temp_run_dir):
         GenerativeModel,
         vocab_size=10,
         hidden_size=8,
-        collate_fn_target="trainite.models.rope_transformer.CausalLMCollateFn",
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
     )
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
@@ -643,7 +652,7 @@ def test_log_inference_passes_temperature(project_config, temp_run_dir):
         GenerativeModel,
         vocab_size=10,
         hidden_size=8,
-        collate_fn_target="trainite.models.rope_transformer.CausalLMCollateFn",
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
     )
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
@@ -927,9 +936,6 @@ def test_decoder_trainer_distributed_two_workers(tmp_path, model):
 
 @pytest.mark.parametrize("ignore_index", [-100, -1])
 def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
-    from trainite.config.loss import Gemma4MoELoss
-    from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
-
     project_config.model = cc(
         Gemma4MoEModel,
         hidden_size=8,
@@ -970,3 +976,70 @@ def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
     expected_eval = trainer.criterion.cross_entropy(flat_logits, flat_targets).item()
     assert trainer.val_evaluator.state.metrics["loss"] == pytest.approx(expected_eval)
     assert "token_accuracy" in trainer.val_evaluator.state.metrics
+
+
+def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
+    cfg = ProjectConfig(
+        project_name="pack_test",
+        preprocessor=cc(CharTokenizer, charset="@alpha"),
+        model=RoPETransformerModelConfig(
+            collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+            hidden_size=16,
+            num_layers=1,
+            num_heads=2,
+            feedforward_dim=32,
+            dropout=0.0,
+        ),
+        data=StringReverseDataConfig(
+            dataset=StringReverseDatasetConfig(per_seq_size=10, min_seq_len=2, max_seq_len=4),
+            dataloader=DataLoaderConfig(batch_size=4, shuffle=True, num_workers=0),
+        ),
+        trainer=TrainerConfig(
+            epochs=1,
+            log_every_steps=1,
+            early_stopping_patience=None,
+            pack=True,
+            pack_max_seq_len=24,
+        ),
+        output=OutputConfig(root=str(tmp_path), run_name="pack_run"),
+        device="cpu",
+    )
+    trainer = create_trainer_from_config(cfg)
+    train_batch = next(iter(trainer.train_loader))
+    eval_batch = next(iter(trainer.train_eval_loader))
+
+    assert "position_ids" in train_batch
+    assert "position_ids" not in eval_batch
+
+    trainer.run()
+    assert torch.isfinite(torch.tensor(trainer.val_evaluator.state.metrics["loss"]))
+    assert 0.0 <= trainer.val_evaluator.state.metrics["token_accuracy"] <= 1.0
+
+
+def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_config):
+    project_config.model = cc(
+        RoPETransformerModel,
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+        hidden_size=16,
+        num_layers=1,
+        num_heads=2,
+        feedforward_dim=32,
+        dropout=0.0,
+    )
+    project_config.data.train.dataset = cc(StringReverseDataset, per_seq_size=6, min_seq_len=2, max_seq_len=3)
+    project_config.data.train.transform = cc(PromptCompletionTransform)
+    project_config.data.val.dataset = cc(StringReverseDataset, per_seq_size=4, min_seq_len=2, max_seq_len=3)
+    project_config.data.val.transform = cc(PromptCompletionTransform)
+    project_config.trainer.pack = True
+    project_config.trainer.pack_max_seq_len = 24
+
+    trainer = create_trainer_from_config(project_config)
+    assert "position_ids" in next(iter(trainer.train_loader))
+    assert "position_ids" not in next(iter(trainer.train_eval_loader))
+
+    trainer.tokenizer.eos_token_id = None
+    out = trainer.generate(
+        [torch.tensor([1, 5], device=trainer.device)],
+        max_new_tokens=2,
+    )
+    assert out.shape == (1, 4)
