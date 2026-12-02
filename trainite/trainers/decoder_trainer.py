@@ -100,14 +100,21 @@ class Trainer:
             torch.device("cpu") if self.accelerator.device.type == "cpu" else self.accelerator.device
         )
 
-        # Build tokenizer from config (e.g. CharTokenizer)
+        self.criterion = instantiate(config.loss)
+        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
+        self.requires_router_info = getattr(self.criterion, "requires_router_info", False)
+        self.train_forward_kwargs = {"return_router_info": True} if self.requires_router_info else {}
+
+        # Build tokenizer and train/val/test DataLoaders from config
         self.tokenizer = instantiate(config.preprocessor)
-        # Build train/val/test DataLoaders from the data config
-        self.train_loader, self.val_loader, self.test_loader = build_dataloaders(
+        train_loader, train_eval_loader, val_loader, test_loader = build_dataloaders(
             config.data,
             self.tokenizer,
             config.seed,
             collate_fn_target=config.model.collate_fn_target,
+            pack=self.trainer_config.pack,
+            pack_max_seq_len=self.trainer_config.pack_max_seq_len,
+            ignore_index=self.ignore_index,
         )
         self.model = build_model(
             config.model, self.device, vocab_size=self.tokenizer.vocab_size, pad_token_id=self.tokenizer.pad_token_id
@@ -119,19 +126,24 @@ class Trainer:
         self.inference_num_samples = self.trainer_config.inference_num_samples
         self.max_inference_new_tokens = self.trainer_config.max_inference_new_tokens
         self.inference_temperature = self.trainer_config.inference_temperature
-        self.criterion = instantiate(config.loss)
-        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
-        self.requires_router_info = getattr(self.criterion, "requires_router_info", False)
-        self.train_forward_kwargs = {"return_router_info": True} if self.requires_router_info else {}
 
         # Prepare components for distributed execution and mixed precision
-        self.model, self.optimizer, self.train_loader, self.val_loader, self.test_loader = self.accelerator.prepare(
+        (
             self.model,
             self.optimizer,
             self.train_loader,
+            prepared_train_eval_loader,
             self.val_loader,
             self.test_loader,
+        ) = self.accelerator.prepare(
+            self.model,
+            self.optimizer,
+            train_loader,
+            train_eval_loader,
+            val_loader,
+            test_loader,
         )
+        self.train_eval_loader = prepared_train_eval_loader or self.train_loader
 
         self.total_iters: int = len(self.train_loader) * self.epochs
         self.trainer = Engine(self._train_step)
@@ -253,7 +265,10 @@ class Trainer:
             attention_mask = attention_mask.to(self.device)
 
         self.optimizer.zero_grad(set_to_none=True)
-        outputs = self.model(inputs, attention_mask=attention_mask, **self.train_forward_kwargs)
+        forward_kwargs = dict(self.train_forward_kwargs)
+        if (position_ids := batch.get("position_ids")) is not None:
+            forward_kwargs["position_ids"] = position_ids.to(self.device)
+        outputs = self.model(inputs, attention_mask=attention_mask, **forward_kwargs)
         logits = outputs if isinstance(outputs, torch.Tensor) else outputs[0]
         loss = self.criterion(outputs, targets)
 
@@ -311,7 +326,9 @@ class Trainer:
         (potentially much larger) training set every epoch.
         """
         self.logger.info("Evaluating on training set...")
-        self.train_evaluator.run(self.train_loader, epoch_length=min(len(self.train_loader), len(self.val_loader)))
+        self.train_evaluator.run(
+            self.train_eval_loader, epoch_length=min(len(self.train_eval_loader), len(self.val_loader))
+        )
         train_metrics = self.train_evaluator.state.metrics
         epoch = engine.state.epoch
 
@@ -527,25 +544,19 @@ class Trainer:
         eos_id = self.tokenizer.eos_token_id
         pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
 
-        # Left-pad (reverse -> pad_sequence -> reverse) so every row ends in the
-        # same column. Safe only for rotary positions: absolute/sinusoidal
-        # embeddings indexed by slot need right-padding or position_ids derived
-        # from the mask instead of the raw slot index.
+        # Left-pad so every row ends in the same column. Safe only for rotary
+        # positions: absolute/sinusoidal embeddings indexed by slot need
+        # right-padding or position_ids derived from the mask instead of slot index.
         expanded = [t for t in prompts for _ in range(num_samples)]
-        input_ids = (
-            torch.nn.utils.rnn.pad_sequence([t.flip(0) for t in expanded], batch_first=True, padding_value=pad_token_id)
-            .flip(1)
-            .to(self.device)
-        )
-        attention_mask = (
-            torch.nn.utils.rnn.pad_sequence(
-                [torch.ones_like(t, dtype=torch.long).flip(0) for t in expanded],
-                batch_first=True,
-                padding_value=0,
-            )
-            .flip(1)
-            .to(self.device)
-        )
+        input_ids = torch.nn.utils.rnn.pad_sequence(
+            expanded, batch_first=True, padding_value=pad_token_id, padding_side="left"
+        ).to(self.device)
+        attention_mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(t, dtype=torch.long) for t in expanded],
+            batch_first=True,
+            padding_value=0,
+            padding_side="left",
+        ).to(self.device)
 
         device = self.device
         generated = input_ids
@@ -576,16 +587,17 @@ class Trainer:
             # Once a sequence has emitted EOS we keep re-emitting it (above) and
             # mask the appended token out of attention, so a finished sequence
             # stays frozen while the rest of the batch keeps generating.
-            already_ended = generated[:, -2:-1].eq(eos_id)
-            next_mask = torch.where(
-                already_ended,
-                torch.tensor(0, dtype=attention_mask.dtype, device=device),
-                next_mask,
-            )
+            if eos_id is not None:
+                already_ended = generated[:, -2:-1].eq(eos_id)
+                next_mask = torch.where(
+                    already_ended,
+                    torch.tensor(0, dtype=attention_mask.dtype, device=device),
+                    next_mask,
+                )
             attention_mask = torch.cat([attention_mask, next_mask], dim=-1)
 
             # Stop early if every sequence in the batch has produced EOS
-            if generated[:, -1].eq(eos_id).all():
+            if eos_id is not None and generated[:, -1].eq(eos_id).all():
                 break
 
         return generated
