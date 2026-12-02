@@ -544,25 +544,19 @@ class Trainer:
         eos_id = self.tokenizer.eos_token_id
         pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
 
-        # Left-pad (reverse -> pad_sequence -> reverse) so every row ends in the
-        # same column. Safe only for rotary positions: absolute/sinusoidal
-        # embeddings indexed by slot need right-padding or position_ids derived
-        # from the mask instead of the raw slot index.
+        # Left-pad so every row ends in the same column. Safe only for rotary
+        # positions: absolute/sinusoidal embeddings indexed by slot need
+        # right-padding or position_ids derived from the mask instead of slot index.
         expanded = [t for t in prompts for _ in range(num_samples)]
-        input_ids = (
-            torch.nn.utils.rnn.pad_sequence([t.flip(0) for t in expanded], batch_first=True, padding_value=pad_token_id)
-            .flip(1)
-            .to(self.device)
-        )
-        attention_mask = (
-            torch.nn.utils.rnn.pad_sequence(
-                [torch.ones_like(t, dtype=torch.long).flip(0) for t in expanded],
-                batch_first=True,
-                padding_value=0,
-            )
-            .flip(1)
-            .to(self.device)
-        )
+        input_ids = torch.nn.utils.rnn.pad_sequence(
+            expanded, batch_first=True, padding_value=pad_token_id, padding_side="left"
+        ).to(self.device)
+        attention_mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(t, dtype=torch.long) for t in expanded],
+            batch_first=True,
+            padding_value=0,
+            padding_side="left",
+        ).to(self.device)
 
         device = self.device
         generated = input_ids

@@ -235,11 +235,6 @@ def build_dataset(dataset_config: Any, transform_config: Any, tokenizer: Any) ->
     return TransformedDataset(dataset, transform)
 
 
-def left_pad_sequence(values: list[torch.Tensor], padding_value: int) -> torch.Tensor:
-    """Left-pad 1D tensors along dim=0 by flipping, right-padding, and flipping back."""
-    return pad_sequence([v.flip(0) for v in values], batch_first=True, padding_value=padding_value).flip(1)
-
-
 class CausalLMCollateFn:
     """Collate causal-LM items with optional First-Fit Decreasing sequence packing.
 
@@ -265,12 +260,27 @@ class CausalLMCollateFn:
     def __call__(self, batch: list[Any]) -> dict[str, torch.Tensor]:
         if not self.pack:
             return {
-                "input_ids": left_pad_sequence([item.train_input_ids for item in batch], self.pad_token_id),
-                "attention_mask": left_pad_sequence([item.attention_mask for item in batch], 0),
-                "labels": left_pad_sequence([item.train_label_ids for item in batch], self.ignore_index),
+                "input_ids": pad_sequence(
+                    [x.train_input_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.pad_token_id,
+                    padding_side="left",
+                ),
+                "attention_mask": pad_sequence(
+                    [x.attention_mask for x in batch],
+                    batch_first=True,
+                    padding_value=0,
+                    padding_side="left",
+                ),
+                "labels": pad_sequence(
+                    [x.train_label_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.ignore_index,
+                    padding_side="left",
+                ),
             }
 
-        max_item_len = max(len(item.train_input_ids) for item in batch)
+        max_item_len = max(len(x.train_input_ids) for x in batch)
         if self.max_seq_len is not None and max_item_len > self.max_seq_len:
             raise ValueError(f"Item length {max_item_len} exceeds pack max_seq_len={self.max_seq_len}.")
         cap = self.max_seq_len if self.max_seq_len is not None else max_item_len
@@ -278,38 +288,38 @@ class CausalLMCollateFn:
         bins: list[list[Any]] = []
         bin_lens: list[int] = []
         for item in sorted(batch, key=lambda x: len(x.train_input_ids), reverse=True):
-            length = len(item.train_input_ids)
+            n = len(item.train_input_ids)
             for idx, used in enumerate(bin_lens):
-                if used + length <= cap:
+                if used + n <= cap:
                     bins[idx].append(item)
-                    bin_lens[idx] += length
+                    bin_lens[idx] += n
                     break
             else:
                 bins.append([item])
-                bin_lens.append(length)
+                bin_lens.append(n)
 
-        width = max(bin_lens)
-        num_bins = len(bins)
-        input_ids = torch.full((num_bins, width), self.pad_token_id, dtype=torch.long)
-        labels = torch.full((num_bins, width), self.ignore_index, dtype=torch.long)
-        attention_mask = torch.zeros((num_bins, width), dtype=torch.long)
-        position_ids = torch.zeros((num_bins, width), dtype=torch.long)
-
-        for row, items in enumerate(bins):
-            cursor = 0
-            for item in items:
-                n = len(item.train_input_ids)
-                input_ids[row, cursor : cursor + n] = item.train_input_ids
-                labels[row, cursor : cursor + n] = item.train_label_ids
-                attention_mask[row, cursor : cursor + n] = item.attention_mask
-                position_ids[row, cursor : cursor + n] = torch.arange(n, dtype=torch.long)
-                cursor += n
-
+        pos_range = torch.arange(max_item_len, dtype=torch.long)
         return {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "labels": labels,
-            "position_ids": position_ids,
+            "input_ids": pad_sequence(
+                [torch.cat([x.train_input_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.pad_token_id,
+            ),
+            "attention_mask": pad_sequence(
+                [torch.cat([x.attention_mask for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
+            "labels": pad_sequence(
+                [torch.cat([x.train_label_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.ignore_index,
+            ),
+            "position_ids": pad_sequence(
+                [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
         }
 
 
