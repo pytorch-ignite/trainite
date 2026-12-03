@@ -100,14 +100,21 @@ class Trainer:
             torch.device("cpu") if self.accelerator.device.type == "cpu" else self.accelerator.device
         )
 
-        # Build tokenizer from config (e.g. CharTokenizer)
+        self.criterion = instantiate(config.loss)
+        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
+        self.requires_router_info = getattr(self.criterion, "requires_router_info", False)
+        self.train_forward_kwargs = {"return_router_info": True} if self.requires_router_info else {}
+
+        # Build tokenizer and train/val/test DataLoaders from config
         self.tokenizer = instantiate(config.preprocessor)
-        # Build train/val/test DataLoaders from the data config
-        self.train_loader, self.val_loader, self.test_loader = build_dataloaders(
+        train_loader, train_eval_loader, val_loader, test_loader = build_dataloaders(
             config.data,
             self.tokenizer,
             config.seed,
             collate_fn_target=config.model.collate_fn_target,
+            pack=self.trainer_config.pack,
+            pack_max_seq_len=self.trainer_config.pack_max_seq_len,
+            ignore_index=self.ignore_index,
         )
         self.model = build_model(
             config.model, self.device, vocab_size=self.tokenizer.vocab_size, pad_token_id=self.tokenizer.pad_token_id
@@ -118,19 +125,25 @@ class Trainer:
         self.inference_every_epochs = self.trainer_config.inference_every_epochs
         self.inference_num_samples = self.trainer_config.inference_num_samples
         self.max_inference_new_tokens = self.trainer_config.max_inference_new_tokens
-        self.criterion = instantiate(config.loss)
-        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
-        self.requires_router_info = getattr(self.criterion, "requires_router_info", False)
-        self.train_forward_kwargs = {"return_router_info": True} if self.requires_router_info else {}
+        self.inference_temperature = self.trainer_config.inference_temperature
 
         # Prepare components for distributed execution and mixed precision
-        self.model, self.optimizer, self.train_loader, self.val_loader, self.test_loader = self.accelerator.prepare(
+        (
             self.model,
             self.optimizer,
             self.train_loader,
+            prepared_train_eval_loader,
             self.val_loader,
             self.test_loader,
+        ) = self.accelerator.prepare(
+            self.model,
+            self.optimizer,
+            train_loader,
+            train_eval_loader,
+            val_loader,
+            test_loader,
         )
+        self.train_eval_loader = prepared_train_eval_loader or self.train_loader
 
         self.total_iters: int = len(self.train_loader) * self.epochs
         self.trainer = Engine(self._train_step)
@@ -252,7 +265,10 @@ class Trainer:
             attention_mask = attention_mask.to(self.device)
 
         self.optimizer.zero_grad(set_to_none=True)
-        outputs = self.model(inputs, attention_mask=attention_mask, **self.train_forward_kwargs)
+        forward_kwargs = dict(self.train_forward_kwargs)
+        if (position_ids := batch.get("position_ids")) is not None:
+            forward_kwargs["position_ids"] = position_ids.to(self.device)
+        outputs = self.model(inputs, attention_mask=attention_mask, **forward_kwargs)
         logits = outputs if isinstance(outputs, torch.Tensor) else outputs[0]
         loss = self.criterion(outputs, targets)
 
@@ -310,7 +326,9 @@ class Trainer:
         (potentially much larger) training set every epoch.
         """
         self.logger.info("Evaluating on training set...")
-        self.train_evaluator.run(self.train_loader, epoch_length=min(len(self.train_loader), len(self.val_loader)))
+        self.train_evaluator.run(
+            self.train_eval_loader, epoch_length=min(len(self.train_eval_loader), len(self.val_loader))
+        )
         train_metrics = self.train_evaluator.state.metrics
         epoch = engine.state.epoch
 
@@ -441,8 +459,6 @@ class Trainer:
             return
         self.logger.info(f"Epoch {engine.state.epoch}: Running inference on {name} samples...")
 
-        pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
-
         dataset = loader.dataset
         total_samples = len(dataset)  # type: ignore
         num_samples = min(self.inference_num_samples, total_samples)
@@ -462,47 +478,14 @@ class Trainer:
             sources.append(source)
         self.model.eval()
 
-        # Left-pad the prompts (reverse -> pad_sequence -> reverse) so every
-        # sequence in the batch ends at the same position and the newly
-        # generated tokens line up in a single column.
-        #
-        # NOTE: this is safe for the default model because it uses rotary
-        # (relative) positions, where shifting the whole prompt right by the
-        # pad width preserves the distances between real tokens and the padding
-        # is masked out of attention. If you swap in a model with absolute or
-        # sinusoidal position embeddings indexed by slot, left-padding will
-        # offset every real token's position and silently degrade generation --
-        # you would then need to right-pad, or derive position_ids from the
-        # attention mask instead of using the raw slot index.
-        batch_input_ids = (
-            torch.nn.utils.rnn.pad_sequence(
-                [t.flip(0) for t in prompt_ids_list], batch_first=True, padding_value=pad_token_id
-            )
-            .flip(1)
-            .to(self.device)
-        )
-        batch_attention_mask = (
-            torch.nn.utils.rnn.pad_sequence(
-                [torch.ones_like(t, dtype=torch.long).flip(0) for t in prompt_ids_list],
-                batch_first=True,
-                padding_value=0,
-            )
-            .flip(1)
-            .to(self.device)
-        )
         sequences = self.generate(
-            input_ids=batch_input_ids,
+            prompt_ids_list,
             max_new_tokens=self.max_inference_new_tokens,
-            attention_mask=batch_attention_mask,
+            temperature=self.inference_temperature,
         )
-        new_tokens = sequences[:, batch_input_ids.shape[1] :]
-        decoded_strs = [
-            self.tokenizer.decode(
-                tokens.tolist(),
-                skip_special_tokens=True,
-            )
-            for tokens in new_tokens
-        ]
+        # Left-padding puts every generated token after the longest prompt
+        new_tokens = sequences[:, max(t.numel() for t in prompt_ids_list) :]
+        decoded_strs = [self.tokenizer.decode(tokens.tolist(), skip_special_tokens=True) for tokens in new_tokens]
 
         for idx, (source, target, prediction) in enumerate(zip(sources, targets, decoded_strs), 1):
             self.logger.info(
@@ -528,37 +511,65 @@ class Trainer:
     @torch.no_grad()
     def generate(
         self,
-        input_ids: torch.Tensor,
+        prompts: list[torch.Tensor],
         max_new_tokens: int,
-        attention_mask: torch.Tensor,
+        temperature: float | None = None,
+        num_samples: int = 1,
     ) -> torch.Tensor:
-        """Generate text token IDs from prompt input_ids.
+        """Generate text token IDs from variable-length prompts.
 
-        Expects a pre-padded tensor (B, S). The caller is responsible for
-        left-padding and providing an attention mask before calling this method.
+        Left-pads ``prompts`` and builds the attention mask internally so every
+        sequence in the batch ends at the same position and the newly generated
+        tokens line up in a single column.
 
         Args:
-            input_ids: Prompt token IDs of shape (batch, seq_len).
+            prompts: Prompt token ID tensors, each of shape ``(seq_len,)``.
             max_new_tokens: Maximum number of new tokens to generate.
-            attention_mask: Optional attention mask of shape (batch, seq_len).
+            temperature: ``None`` for greedy decoding (argmax), or a positive
+                value to sample from ``softmax(logits / temperature)``.
+            num_samples: Sequences to generate per prompt. Rows are
+                prompt-major: row ``i * num_samples + j`` is sample ``j`` of
+                prompt ``i``. Samples only differ when ``temperature`` is set.
         Returns:
             Tensor containing the full token IDs (prompt + newly generated tokens)
-            of shape (batch, prompt_len + new_tokens).
+            of shape (batch * num_samples, padded_prompt_len + new_tokens).
         """
+        if temperature is not None and temperature <= 0:
+            raise ValueError("temperature must be greater than 0")
+        if num_samples < 1:
+            raise ValueError("num_samples must be at least 1")
         unwrapped_model = self.accelerator.unwrap_model(self.model)
         unwrapped_model.eval()
 
         eos_id = self.tokenizer.eos_token_id
+        pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
+
+        # Left-pad so every row ends in the same column. Safe only for rotary
+        # positions: absolute/sinusoidal embeddings indexed by slot need
+        # right-padding or position_ids derived from the mask instead of slot index.
+        expanded = [t for t in prompts for _ in range(num_samples)]
+        input_ids = torch.nn.utils.rnn.pad_sequence(
+            expanded, batch_first=True, padding_value=pad_token_id, padding_side="left"
+        ).to(self.device)
+        attention_mask = torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(t, dtype=torch.long) for t in expanded],
+            batch_first=True,
+            padding_value=0,
+            padding_side="left",
+        ).to(self.device)
 
         device = self.device
-        generated = input_ids.clone()
+        generated = input_ids
 
         for _ in range(max_new_tokens):
             logits = unwrapped_model(generated, attention_mask=attention_mask)
             # Take the logits at the last position — this is the prediction for the next token
             next_token_logits = logits[:, -1, :]
-            # Greedy decoding: pick the highest-probability token at each step
-            next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+            # None -> greedy argmax; else sample from softmax(logits / temperature)
+            if temperature is None:
+                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+            else:
+                next_token = torch.multinomial(torch.softmax(next_token_logits / temperature, dim=-1), num_samples=1)
             if eos_id is not None:
                 # If a sequence already ended (last token is EOS), keep emitting EOS
                 # so the sequence stays frozen while other sequences in the batch finish
@@ -576,16 +587,17 @@ class Trainer:
             # Once a sequence has emitted EOS we keep re-emitting it (above) and
             # mask the appended token out of attention, so a finished sequence
             # stays frozen while the rest of the batch keeps generating.
-            already_ended = generated[:, -2:-1].eq(eos_id)
-            next_mask = torch.where(
-                already_ended,
-                torch.tensor(0, dtype=attention_mask.dtype, device=device),
-                next_mask,
-            )
+            if eos_id is not None:
+                already_ended = generated[:, -2:-1].eq(eos_id)
+                next_mask = torch.where(
+                    already_ended,
+                    torch.tensor(0, dtype=attention_mask.dtype, device=device),
+                    next_mask,
+                )
             attention_mask = torch.cat([attention_mask, next_mask], dim=-1)
 
             # Stop early if every sequence in the batch has produced EOS
-            if generated[:, -1].eq(eos_id).all():
+            if eos_id is not None and generated[:, -1].eq(eos_id).all():
                 break
 
         return generated
