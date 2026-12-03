@@ -11,7 +11,7 @@ side question: does expert storage buy measurable Python ability at this scale, 
 The base project was generated with `trainite==0.2.0`:
 
 ```bash
-trainite init py-edu-gemma-moe --model gemma4-moe gemma4-dense --dataset python-edu --trainer decoder-trainer --run-name gemma4_moe__py_edu_15m
+trainite init py-edu-gemma --model gemma4-moe gemma4-dense --dataset python-edu --trainer decoder-trainer --run-name gemma4_moe__py_edu_15m
 ```
 
 Customizations on top of the generated project:
@@ -129,16 +129,31 @@ Checkpoints and logs are written below `outputs/<run_name>/<timestamp>/`.
 
 ### Cloud
 
-`sky.yaml` runs the same command on a rented GPU:
+`sky.yaml` runs the same command on a rented GPU with [SkyPilot](https://docs.skypilot.ai/). SkyPilot
+is an optional dependency, so install it only when you want cloud runs:
 
 ```bash
-sky check
-sky launch sky.yaml
+uv sync --extra sky
+uv run sky check
 ```
 
-Set `envs.CONFIG` to pick the arm, and edit the resource block to change the accelerator, price cap, or
-provider (`cloud: aws`, `cloud: vast`, ...). Without a `cloud` entry SkyPilot picks any provider that
-satisfies the request.
+`sky check` reports which clouds are configured and prints the one-line driver install for each, for
+example `uv pip install "skypilot[aws]"` (or `pip install "skypilot[aws]"` if you are not using uv).
+SkyPilot can also run on your own machines over SSH; see its
+[existing machines guide](https://docs.skypilot.co/en/latest/reservations/existing-machines.html).
+
+Launch an arm, then follow or tear it down:
+
+```bash
+uv run sky launch sky.yaml --env CONFIG=configs/moe.yaml
+uv run sky logs <cluster_name>
+uv run sky down <cluster_name>
+```
+
+`sky.yaml` defaults to `CONFIG=configs/moe.yaml`; pass `CONFIG=configs/dense.yaml` for the other arm.
+Edit the resource block to change the accelerator, price cap, or provider (`cloud: aws`, `cloud: vast`,
+...). Without a `cloud` entry SkyPilot picks any provider that satisfies the request. Every field is
+documented in the [YAML reference](https://docs.skypilot.ai/en/latest/reference/yaml-spec.html).
 
 > [!NOTE]
 > The numbers above were produced on Vast.ai with a small private `vastai` launcher, not
@@ -165,4 +180,4 @@ Open it from this directory with the example's `.venv` kernel.
 * `dataset_impl/python_edu.py` — function extraction and tokenization.
 * `preprocessors/python_bpe.py` — corpus-trained BPE tokenizer.
 * `walkthrough.ipynb` — end-to-end walkthrough with the published weights.
-* `sky.yaml` — SkyPilot cloud launch.
+* `sky.yaml` — SkyPilot cloud launch (install the `sky` extra first).

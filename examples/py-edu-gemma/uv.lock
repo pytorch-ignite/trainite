@@ -4649,7 +4649,7 @@ wheels = [
 ]
 
 [[package]]
-name = "py-edu-gemma-moe"
+name = "py-edu-gemma"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
@@ -4661,11 +4661,15 @@ dependencies = [
     { name = "pydantic" },
     { name = "pytorch-ignite" },
     { name = "pyyaml" },
-    { name = "skypilot" },
     { name = "tensorboard" },
     { name = "torch", version = "2.14.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "torch", version = "2.15.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
     { name = "transformers" },
+]
+
+[package.optional-dependencies]
+sky = [
+    { name = "skypilot" },
 ]
 
 [package.metadata]
@@ -4678,11 +4682,12 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2" },
     { name = "pytorch-ignite" },
     { name = "pyyaml" },
-    { name = "skypilot", specifier = ">=0.14.2" },
+    { name = "skypilot", marker = "extra == 'sky'", specifier = ">=0.14.2" },
     { name = "tensorboard" },
     { name = "torch" },
     { name = "transformers" },
 ]
+provides-extras = ["sky"]
 
 [[package]]
 name = "pyarrow"

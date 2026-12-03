@@ -1,6 +1,6 @@
 # For full SkyPilot YAML reference, visit: https://docs.skypilot.ai/en/latest/reference/yaml-spec.html
 
-name: "py-edu-gemma-moe"
+name: "py-edu-gemma"
 
 workdir: .
 
