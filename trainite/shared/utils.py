@@ -392,22 +392,48 @@ def _loaders_from_ratios(
     pack_max_seq_len: int | None = None,
     ignore_index: int = -100,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build DataLoaders by splitting a single dataset by ratio."""
     dataset = build_dataset(data_config.dataset, data_config.transform, tokenizer)
     total_len = len(dataset)  # type: ignore
     if total_len == 0:
         raise ValueError("Training dataset is empty. Cannot perform train/val/test split.")
     val_ratio = data_config.val_ratio
-    test_ratio = data_config.test_ratio
-    train_len = int(total_len * (1.0 - test_ratio - val_ratio))
-    val_len = int(total_len * val_ratio)
-    test_len = total_len - train_len - val_len
-    train_ds, val_ds, test_ds = random_split(
-        dataset,
-        [train_len, val_len, test_len],
-        generator=torch.Generator().manual_seed(seed),
-    )
     dl = data_config.dataloader
+
+    if data_config.test is not None:
+        val_len = int(total_len * val_ratio)
+        train_len = total_len - val_len
+        train_ds, val_ds = random_split(
+            dataset,
+            [train_len, val_len],
+            generator=torch.Generator().manual_seed(seed),
+        )
+        test_dataset = build_dataset(data_config.test.dataset, data_config.test.transform, tokenizer)
+        test_loader = create_dataloader(
+            test_dataset,
+            data_config.test.dataloader,
+            tokenizer,
+            shuffle=False,
+            collate_fn_target=collate_fn_target,
+            ignore_index=ignore_index,
+        )
+    else:
+        test_ratio = data_config.test_ratio
+        train_len = int(total_len * (1.0 - test_ratio - val_ratio))
+        val_len = int(total_len * val_ratio)
+        test_len = total_len - train_len - val_len
+        train_ds, val_ds, test_ds = random_split(
+            dataset,
+            [train_len, val_len, test_len],
+            generator=torch.Generator().manual_seed(seed),
+        )
+        test_loader = (
+            create_dataloader(
+                test_ds, dl, tokenizer, shuffle=False, collate_fn_target=collate_fn_target, ignore_index=ignore_index
+            )
+            if test_len > 0
+            else None
+        )
+
     return (
         create_dataloader(
             train_ds,
@@ -422,11 +448,7 @@ def _loaders_from_ratios(
         create_dataloader(
             val_ds, dl, tokenizer, shuffle=False, collate_fn_target=collate_fn_target, ignore_index=ignore_index
         ),
-        create_dataloader(
-            test_ds, dl, tokenizer, shuffle=False, collate_fn_target=collate_fn_target, ignore_index=ignore_index
-        )
-        if test_len > 0
-        else None,
+        test_loader,
     )
 
 
