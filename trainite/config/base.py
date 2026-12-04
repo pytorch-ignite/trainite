@@ -63,15 +63,26 @@ class DataConfigBase(BaseModel):
 
 
 class DataWithAutoSplit(BaseModel):
+    """Draw train/val from one pool, optionally with a separate test split.
+
+    By default a single dataset is split into train/val/test by ratio.  When
+    ``test`` is set, train and val are drawn from ``dataset`` and the test
+    loader is built from ``test`` instead, which is how out-of-distribution
+    test sets (for example longer arithmetic operands) are configured.
+    """
+
     model_config = ConfigDict(validate_assignment=True)
     dataset: DatasetConfig
     transform: TransformConfig | None = None
     dataloader: DataLoaderConfig = Field(default_factory=DataLoaderConfig)
     test_ratio: float = Field(default=0.2, ge=0.0, lt=0.5)
     val_ratio: float = Field(default=0.1, gt=0.0, lt=0.3)
+    test: SplitConfig | None = None
 
     @model_validator(mode="after")
     def check_split_ratios(self) -> Self:
+        if self.test is not None and self.test_ratio != 0.0:
+            raise ValueError("test_ratio must be 0 when an explicit test split is provided")
         train_ratio = 1.0 - self.test_ratio - self.val_ratio
         if train_ratio <= 0.5:
             raise ValueError("train ratio (1.0 - test_ratio - val_ratio) must be greater than 0.5")
