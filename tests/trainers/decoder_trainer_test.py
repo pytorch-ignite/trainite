@@ -26,9 +26,20 @@ from trainite.config.base import (
     DatasetConfig,
     TransformConfig,
 )
-from trainite.datasets.string_reverse import DatapointModel
 from trainite.trainers.decoder_trainer import Trainer, _flatten
 from trainite.config.base import ProjectConfig, TrainerConfig
+from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
+from trainite.config.loss import Gemma4MoELoss
+from trainite.config.models import RoPETransformerModelConfig
+from trainite.datasets.string_reverse import (
+    DatapointModel,
+    PromptCompletionTransform,
+    StringReverseDataset,
+)
+from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
+from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
+from trainite.models.rope_transformer import RoPETransformerModel
+from trainite.preprocessors.char_tokenizer import CharTokenizer
 from ignite.engine import Events
 from ignite.handlers import EarlyStopping
 import ignite.distributed as idist
@@ -277,8 +288,6 @@ class DoubleCELoss(nn.Module):
     def __init__(self, ignore_index=-100):
         super().__init__()
         self.ignore_index = ignore_index
-        from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
-
         self.ce = CausalLMCrossEntropyLoss(ignore_index=ignore_index)
 
     def forward(self, logits, targets):
@@ -594,6 +603,7 @@ def test_decoder_trainer_dataloader_class_collate_fn(project_config):
         {"inference_every_epochs": 0},
         {"max_inference_new_tokens": 0},
         {"inference_num_samples": 0},
+        {"inference_temperature": 0},
         {"inference_every_epochs": -1},
         {"max_inference_new_tokens": -1},
         {"inference_num_samples": -1},
@@ -613,7 +623,7 @@ def test_setup_inference_and_log_success(project_config, temp_run_dir):
         GenerativeModel,
         vocab_size=10,
         hidden_size=8,
-        collate_fn_target="trainite.models.rope_transformer.CausalLMCollateFn",
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
     )
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
@@ -635,6 +645,44 @@ def test_setup_inference_and_log_success(project_config, temp_run_dir):
     trainer.run()
 
 
+def test_log_inference_passes_temperature(project_config, temp_run_dir):
+    project_config.trainer.inference_temperature = 0.8
+    project_config.model = cc(
+        GenerativeModel,
+        vocab_size=10,
+        hidden_size=8,
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+    )
+    transform = cc(DummyTransform)
+    project_config.data.train.dataset = cc(
+        GenerativeDataset,
+        size=16,
+        seq_len=4,
+        vocab_size=10,
+    )
+    project_config.data.train.transform = transform
+    project_config.data.val.dataset = cc(
+        GenerativeDataset,
+        size=8,
+        seq_len=4,
+        vocab_size=10,
+    )
+    project_config.data.val.transform = transform
+    trainer = create_trainer_from_config(project_config)
+
+    def fake_generate(prompts, max_new_tokens, temperature=None):
+        width = max(t.numel() for t in prompts) + max_new_tokens
+        return torch.zeros(len(prompts), width, dtype=torch.long)
+
+    with mock.patch.object(trainer, "generate", side_effect=fake_generate) as mock_gen:
+        engine = mock.Mock()
+        engine.state.epoch = 1
+        engine.state.iteration = 1
+        trainer._log_inference(engine, trainer.train_loader, "Train")
+
+    assert mock_gen.call_args.kwargs["temperature"] == 0.8
+
+
 def test_decoder_trainer_grad_clip_norm(project_config):
     project_config.trainer.grad_clip_norm = 1.0
     trainer = create_trainer_from_config(project_config)
@@ -643,7 +691,8 @@ def test_decoder_trainer_grad_clip_norm(project_config):
     assert mock_clip.called
 
 
-def test_decoder_trainer_generate(project_config):
+@pytest.mark.parametrize("temperature", [None, 1.0, 0.5])
+def test_decoder_trainer_generate(project_config, temperature):
     trainer = create_trainer_from_config(project_config)
     trainer.model.eval()
 
@@ -651,17 +700,53 @@ def test_decoder_trainer_generate(project_config):
 
         def mock_forward_fn(x, attention_mask=None):
             logits = torch.zeros(x.shape[0], x.shape[1], trainer.tokenizer.vocab_size, device=idist.device())
-            logits[:, -1, 7] = 10.0
+            logits[:, -1, 7] = 100.0
             return logits
 
         mock_forward.side_effect = mock_forward_fn
 
-        input_ids = torch.tensor([[5, 6]], dtype=torch.long, device=idist.device())
-        attention_mask = torch.ones_like(input_ids, dtype=torch.long, device=idist.device())
+        prompts = [
+            torch.tensor([5, 6], dtype=torch.long, device=idist.device()),
+            torch.tensor([9], dtype=torch.long, device=idist.device()),
+        ]
 
-        generated = trainer.generate(input_ids, max_new_tokens=1, attention_mask=attention_mask)
+        generated = trainer.generate(prompts, max_new_tokens=1, temperature=temperature)
         assert isinstance(generated, torch.Tensor)
+        # Shorter prompt is left-padded so both rows share the last column
         assert generated[0].tolist() == [5, 6, 7]
+        assert generated[1].tolist() == [0, 9, 7]
+
+
+def test_decoder_trainer_generate_num_samples(project_config):
+    trainer = create_trainer_from_config(project_config)
+    trainer.model.eval()
+
+    with mock.patch.object(trainer.model, "forward") as mock_forward:
+
+        def mock_forward_fn(x, attention_mask=None):
+            logits = torch.zeros(x.shape[0], x.shape[1], trainer.tokenizer.vocab_size, device=idist.device())
+            logits[:, -1, 7] = 100.0
+            return logits
+
+        mock_forward.side_effect = mock_forward_fn
+
+        prompts = [
+            torch.tensor([5, 6], dtype=torch.long),
+            torch.tensor([9], dtype=torch.long),
+        ]
+
+        generated = trainer.generate(prompts, max_new_tokens=1, num_samples=2)
+        # Rows are prompt-major: 2 samples of prompt 0, then 2 of prompt 1
+        assert generated.tolist() == [[5, 6, 7], [5, 6, 7], [0, 9, 7], [0, 9, 7]]
+
+
+@pytest.mark.parametrize("temperature", [0.0, -1.0])
+def test_decoder_trainer_generate_rejects_invalid_temperature(project_config, temperature):
+    trainer = create_trainer_from_config(project_config)
+    prompt = torch.tensor([5, 6], dtype=torch.long, device=idist.device())
+
+    with pytest.raises(ValueError, match="temperature must be greater than 0"):
+        trainer.generate([prompt], max_new_tokens=1, temperature=temperature)
 
 
 @pytest.mark.parametrize(
@@ -828,9 +913,6 @@ def test_decoder_trainer_distributed_two_workers(tmp_path):
 
 @pytest.mark.parametrize("ignore_index", [-100, -1])
 def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
-    from trainite.config.loss import Gemma4MoELoss
-    from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
-
     project_config.model = cc(
         Gemma4MoEModel,
         hidden_size=8,
@@ -871,3 +953,70 @@ def test_gemma_moe_loss_training_and_evaluation(project_config, ignore_index):
     expected_eval = trainer.criterion.cross_entropy(flat_logits, flat_targets).item()
     assert trainer.val_evaluator.state.metrics["loss"] == pytest.approx(expected_eval)
     assert "token_accuracy" in trainer.val_evaluator.state.metrics
+
+
+def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
+    cfg = ProjectConfig(
+        project_name="pack_test",
+        preprocessor=cc(CharTokenizer, charset="@alpha"),
+        model=RoPETransformerModelConfig(
+            collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+            hidden_size=16,
+            num_layers=1,
+            num_heads=2,
+            feedforward_dim=32,
+            dropout=0.0,
+        ),
+        data=StringReverseDataConfig(
+            dataset=StringReverseDatasetConfig(per_seq_size=10, min_seq_len=2, max_seq_len=4),
+            dataloader=DataLoaderConfig(batch_size=4, shuffle=True, num_workers=0),
+        ),
+        trainer=TrainerConfig(
+            epochs=1,
+            log_every_steps=1,
+            early_stopping_patience=None,
+            pack=True,
+            pack_max_seq_len=24,
+        ),
+        output=OutputConfig(root=str(tmp_path), run_name="pack_run"),
+        device="cpu",
+    )
+    trainer = create_trainer_from_config(cfg)
+    train_batch = next(iter(trainer.train_loader))
+    eval_batch = next(iter(trainer.train_eval_loader))
+
+    assert "position_ids" in train_batch
+    assert "position_ids" not in eval_batch
+
+    trainer.run()
+    assert torch.isfinite(torch.tensor(trainer.val_evaluator.state.metrics["loss"]))
+    assert 0.0 <= trainer.val_evaluator.state.metrics["token_accuracy"] <= 1.0
+
+
+def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_config):
+    project_config.model = cc(
+        RoPETransformerModel,
+        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+        hidden_size=16,
+        num_layers=1,
+        num_heads=2,
+        feedforward_dim=32,
+        dropout=0.0,
+    )
+    project_config.data.train.dataset = cc(StringReverseDataset, per_seq_size=6, min_seq_len=2, max_seq_len=3)
+    project_config.data.train.transform = cc(PromptCompletionTransform)
+    project_config.data.val.dataset = cc(StringReverseDataset, per_seq_size=4, min_seq_len=2, max_seq_len=3)
+    project_config.data.val.transform = cc(PromptCompletionTransform)
+    project_config.trainer.pack = True
+    project_config.trainer.pack_max_seq_len = 24
+
+    trainer = create_trainer_from_config(project_config)
+    assert "position_ids" in next(iter(trainer.train_loader))
+    assert "position_ids" not in next(iter(trainer.train_eval_loader))
+
+    trainer.tokenizer.eos_token_id = None
+    out = trainer.generate(
+        [torch.tensor([1, 5], device=trainer.device)],
+        max_new_tokens=2,
+    )
+    assert out.shape == (1, 4)
