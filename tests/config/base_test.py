@@ -165,6 +165,7 @@ def test_project_config_str():
     parsed = yaml.safe_load(output)
 
     assert output.startswith("project_name: test")
+    assert "\n  _target_: a.B" in output
     assert parsed["preprocessor"]["_target_"] == "a.B"
     assert parsed["data"]["dataset"]["_target_"] == "a.D"
     assert parsed["data"]["dataset"]["per_seq_size"] == 256
