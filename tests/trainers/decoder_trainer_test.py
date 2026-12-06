@@ -481,7 +481,6 @@ def test_decoder_trainer_builds_train_and_val_loaders_from_ratios(tmp_path):
                 seq_len=10,
                 vocab_size=100,
             ),
-            test_ratio=0.0,
             val_ratio=0.2,
         ),
         trainer=TrainerConfig(epochs=1),
@@ -499,7 +498,7 @@ def test_decoder_trainer_builds_train_and_val_loaders_from_ratios(tmp_path):
     assert trainer.test_loader is None
 
 
-def test_decoder_trainer_builds_train_val_and_test_loaders_from_ratios(tmp_path):
+def test_decoder_trainer_builds_train_val_and_standalone_test_loaders(tmp_path):
     config = ProjectConfig(
         project_name="test_project",
         preprocessor=cc(DummyTokenizer),
@@ -515,8 +514,16 @@ def test_decoder_trainer_builds_train_val_and_test_loaders_from_ratios(tmp_path)
                 seq_len=10,
                 vocab_size=100,
             ),
-            test_ratio=0.2,
             val_ratio=0.2,
+            test=SplitConfig(
+                dataset=cc(
+                    SimpleDataset,
+                    size=30,
+                    seq_len=10,
+                    vocab_size=100,
+                ),
+                dataloader=DataLoaderConfig(batch_size=8),
+            ),
         ),
         trainer=TrainerConfig(epochs=1),
         output=OutputConfig(root=str(tmp_path), run_name="test"),
@@ -532,9 +539,10 @@ def test_decoder_trainer_builds_train_val_and_test_loaders_from_ratios(tmp_path)
     assert isinstance(trainer.val_loader.dataset, Sized)
     assert isinstance(trainer.test_loader.dataset, Sized)
 
-    assert len(trainer.train_loader.dataset) == 60
+    assert len(trainer.train_loader.dataset) == 80
     assert len(trainer.val_loader.dataset) == 20
-    assert len(trainer.test_loader.dataset) == 20
+    assert len(trainer.test_loader.dataset) == 30
+    assert trainer.test_loader.batch_sampler.batch_size == 8
 
     assert isinstance(trainer.train_loader.batch_sampler.sampler, torch.utils.data.RandomSampler)
     assert isinstance(trainer.val_loader.sampler, torch.utils.data.SequentialSampler)
@@ -546,7 +554,6 @@ def test_decoder_trainer_dataset_is_empty(project_config):
         dataset=cc(
             EmptyDataset,
         ),
-        test_ratio=0.0,
         val_ratio=0.2,
     )
     with pytest.raises(ValueError, match="Training dataset is empty"):

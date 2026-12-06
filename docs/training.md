@@ -49,7 +49,6 @@ data:
     batch_size: 128
     shuffle: true
   val_ratio: 0.1
-  test_ratio: 0.1
 
 trainer:
   epochs: 3
@@ -96,7 +95,7 @@ or GPT-2 tokenizer loader (`preprocessors.gpt2_tokenizer.load_gpt2_tokenizer`), 
 
 **`data`** — Datasets, transforms, and dataloaders. Trainite supports two ways to set up your data splits:
 
-  1. **Auto-split** — provide a single `dataset` block (and optional `transform`) along with `val_ratio` and `test_ratio`. Trainite calls `torch.utils.data.random_split` to divide the data. This is what most starter projects use.
+  1. **Auto-split** — provide a single `dataset` block (and optional `transform`) along with `val_ratio`. Trainite calls `torch.utils.data.random_split` to split the data into `train` and `val`. You can optionally add a standalone `test` block (with its own `dataset`, optional `transform`, and `dataloader`) for test evaluation. This is what most starter projects use.
   2. **Explicit splits** — provide separate `train`, `val`, and optionally `test` blocks, each with its own `dataset`, `transform`, and `dataloader` config.
 
 Note that `dataloader` blocks accept standard PyTorch `DataLoader` options (such as `batch_size`, `shuffle`, and `num_workers`) rather than using a `_target_`.
@@ -128,7 +127,7 @@ Tokenizer defaults by dataset family:
 
 Split behavior by dataset family:
 
-- `string-reverse`, `counting`, `hugging-face`, `python-edu` use auto-split (`val_ratio` / `test_ratio`).
+- `string-reverse`, `counting`, `hugging-face`, `python-edu` use auto-split (`val_ratio`, with an optional standalone `test` split).
 - `wikitext` and `ultrachat-200k` use explicit dataset splits in config (`train` / `val` / optional `test`).
 
 ## Running training

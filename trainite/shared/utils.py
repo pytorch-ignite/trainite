@@ -392,42 +392,57 @@ def _loaders_from_ratios(
     pack_max_seq_len: int | None = None,
     ignore_index: int = -100,
 ) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build DataLoaders by splitting a single dataset by ratio."""
+    """Build train/val DataLoaders by ratio and an optional standalone test DataLoader."""
     dataset = build_dataset(data_config.dataset, data_config.transform, tokenizer)
     total_len = len(dataset)  # type: ignore
+
     if total_len == 0:
-        raise ValueError("Training dataset is empty. Cannot perform train/val/test split.")
-    val_ratio = data_config.val_ratio
-    test_ratio = data_config.test_ratio
-    train_len = int(total_len * (1.0 - test_ratio - val_ratio))
-    val_len = int(total_len * val_ratio)
-    test_len = total_len - train_len - val_len
-    train_ds, val_ds, test_ds = random_split(
+        raise ValueError("Training dataset is empty. Cannot perform train/val split.")
+
+    val_len = int(total_len * data_config.val_ratio)
+    train_len = total_len - val_len
+    train_ds, val_ds = random_split(
         dataset,
-        [train_len, val_len, test_len],
+        [train_len, val_len],
         generator=torch.Generator().manual_seed(seed),
     )
     dl = data_config.dataloader
-    return (
-        create_dataloader(
-            train_ds,
-            dl,
-            tokenizer,
-            shuffle=True,
-            collate_fn_target=collate_fn_target,
-            pack=pack,
-            max_seq_len=pack_max_seq_len if pack else None,
-            ignore_index=ignore_index,
-        ),
-        create_dataloader(
-            val_ds, dl, tokenizer, shuffle=False, collate_fn_target=collate_fn_target, ignore_index=ignore_index
-        ),
-        create_dataloader(
-            test_ds, dl, tokenizer, shuffle=False, collate_fn_target=collate_fn_target, ignore_index=ignore_index
-        )
-        if test_len > 0
-        else None,
+    train_loader = create_dataloader(
+        train_ds,
+        dl,
+        tokenizer,
+        shuffle=True,
+        collate_fn_target=collate_fn_target,
+        pack=pack,
+        max_seq_len=pack_max_seq_len if pack else None,
+        ignore_index=ignore_index,
     )
+    val_loader = create_dataloader(
+        val_ds,
+        dl,
+        tokenizer,
+        shuffle=False,
+        collate_fn_target=collate_fn_target,
+        ignore_index=ignore_index,
+    )
+
+    test_loader = None
+    if data_config.test is not None:
+        test_ds = build_dataset(
+            data_config.test.dataset,
+            data_config.test.transform,
+            tokenizer,
+        )
+        test_loader = create_dataloader(
+            test_ds,
+            data_config.test.dataloader,
+            tokenizer,
+            shuffle=False,
+            collate_fn_target=collate_fn_target,
+            ignore_index=ignore_index,
+        )
+
+    return train_loader, val_loader, test_loader
 
 
 def build_dataloaders(

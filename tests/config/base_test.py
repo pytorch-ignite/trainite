@@ -8,6 +8,12 @@ from trainite.config.base import (
     DatasetConfig,
     TrainerConfig,
 )
+from trainite.config.datasets import (
+    CountingDataConfig,
+    HuggingFaceDataConfig,
+    PythonEduDataConfig,
+    StringReverseDataConfig,
+)
 
 
 class MockComponent(DatasetConfig):
@@ -38,12 +44,21 @@ def test_data_config_option_2():
     # Valid Option 2
     config = DataWithAutoSplit(
         dataset=MockComponent(_target_="dataset.all"),
-        test_ratio=0.2,
         val_ratio=0.1,
     )
     assert config.dataset is not None
-    assert config.test_ratio == 0.2
+    assert config.test is None
     assert config.val_ratio == 0.1
+
+
+def test_data_config_option_2_with_standalone_test():
+    config = DataWithAutoSplit(
+        dataset=MockComponent(_target_="dataset.all"),
+        val_ratio=0.1,
+        test=SplitConfig(dataset=MockComponent(_target_="dataset.test")),
+    )
+    assert config.test is not None
+    assert config.test.dataset.target == "dataset.test"
 
 
 def test_data_config_option_2_missing_dataset():
@@ -52,28 +67,10 @@ def test_data_config_option_2_missing_dataset():
         ValidationError,
         match="Field required",
     ):
-        DataWithAutoSplit(test_ratio=0.2, val_ratio=0.1)  # type: ignore
+        DataWithAutoSplit(val_ratio=0.1)  # type: ignore
 
 
 def test_data_config_invalid_ratios():
-    with pytest.raises(
-        ValidationError,
-        match="greater than or equal to 0",
-    ):
-        DataWithAutoSplit(
-            dataset=MockComponent(_target_="dataset.all"),
-            test_ratio=-0.1,
-        )
-
-    with pytest.raises(
-        ValidationError,
-        match="less than 0.5",
-    ):
-        DataWithAutoSplit(
-            dataset=MockComponent(_target_="dataset.all"),
-            test_ratio=0.5,
-        )
-
     with pytest.raises(
         ValidationError,
         match="greater than 0",
@@ -94,23 +91,36 @@ def test_data_config_invalid_ratios():
 
     with pytest.raises(
         ValidationError,
-        match="must be greater than 0.5",
+        match="test_ratio has been removed",
     ):
         DataWithAutoSplit(
             dataset=MockComponent(_target_="dataset.all"),
-            test_ratio=0.3,
-            val_ratio=0.25,  # test_ratio + val_ratio = 0.55, train = 0.45 <= 0.5
+            test_ratio=0.1,  # type: ignore[call-arg]
         )
 
-    with pytest.raises(
-        ValidationError,
-        match="must be less than or equal to 0.9",
-    ):
-        DataWithAutoSplit(
-            dataset=MockComponent(_target_="dataset.all"),
-            test_ratio=0.01,
-            val_ratio=0.01,  # test_ratio + val_ratio = 0.02, train = 0.98 > 0.9
-        )
+
+@pytest.mark.parametrize(
+    "config_cls",
+    [
+        StringReverseDataConfig,
+        CountingDataConfig,
+        HuggingFaceDataConfig,
+        PythonEduDataConfig,
+    ],
+)
+def test_builtin_autosplit_configs_inherit_validation(config_cls):
+    config = config_cls()
+    assert config.val_ratio == 0.1
+    assert config.test is None
+
+    with pytest.raises(ValidationError, match="greater than 0"):
+        config_cls(val_ratio=0.0)
+
+    with pytest.raises(ValidationError, match="less than 0.3"):
+        config_cls(val_ratio=0.3)
+
+    with pytest.raises(ValidationError, match="test_ratio has been removed"):
+        config_cls(test_ratio=0.1)
 
 
 def test_data_config_empty():

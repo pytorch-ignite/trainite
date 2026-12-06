@@ -1,4 +1,4 @@
-from typing import Literal, Self
+from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -67,17 +67,15 @@ class DataWithAutoSplit(BaseModel):
     dataset: DatasetConfig
     transform: TransformConfig | None = None
     dataloader: DataLoaderConfig = Field(default_factory=DataLoaderConfig)
-    test_ratio: float = Field(default=0.2, ge=0.0, lt=0.5)
     val_ratio: float = Field(default=0.1, gt=0.0, lt=0.3)
+    test: SplitConfig | None = None
 
-    @model_validator(mode="after")
-    def check_split_ratios(self) -> Self:
-        train_ratio = 1.0 - self.test_ratio - self.val_ratio
-        if train_ratio <= 0.5:
-            raise ValueError("train ratio (1.0 - test_ratio - val_ratio) must be greater than 0.5")
-        if train_ratio > 0.9:
-            raise ValueError("train ratio (1.0 - test_ratio - val_ratio) must be less than or equal to 0.9")
-        return self
+    @model_validator(mode="before")
+    @classmethod
+    def reject_test_ratio(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "test_ratio" in data:
+            raise ValueError("test_ratio has been removed; provide a standalone `test` split instead.")
+        return data
 
 
 class TrainerConfig(BaseModel):
