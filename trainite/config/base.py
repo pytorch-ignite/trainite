@@ -1,4 +1,6 @@
 from typing import Literal, Self
+
+import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -107,4 +109,5 @@ class ProjectConfig(BaseModel):
     device: str | None = None
 
     def __str__(self) -> str:
-        return self.model_dump_json(indent=2, by_alias=True, polymorphic_serialization=True)
+        data = self.model_dump(by_alias=True, polymorphic_serialization=True)
+        return yaml.safe_dump(data, sort_keys=False, width=100).rstrip()

@@ -1,4 +1,4 @@
-import json
+import yaml
 
 import pytest
 from pydantic import ValidationError
@@ -22,6 +22,10 @@ class MockComponent(DatasetConfig):
 
 class MockModelConfig(ModelConfig):
     hidden_size: int = 64
+
+
+class MockDataset(DatasetConfig):
+    per_seq_size: int = 256
 
 
 def test_data_config_option_1():
@@ -153,15 +157,15 @@ def test_project_config_str():
         model=MockModelConfig(_target_="a.C"),
         output=OutputConfig(root="out", run_name="run"),
         data=DataWithAutoSplit(
-            dataset=DatasetConfig(_target_="a.D"),
+            dataset=MockDataset(_target_="a.D"),
         ),
     )
 
     output = str(config)
-    parsed = json.loads(output)
+    parsed = yaml.safe_load(output)
 
-    assert "\n" in output
-    assert parsed["project_name"] == "test"
+    assert output.startswith("project_name: test")
     assert parsed["preprocessor"]["_target_"] == "a.B"
     assert parsed["data"]["dataset"]["_target_"] == "a.D"
+    assert parsed["data"]["dataset"]["per_seq_size"] == 256
     assert parsed["model"]["hidden_size"] == 64
