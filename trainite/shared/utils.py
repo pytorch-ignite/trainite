@@ -1,18 +1,31 @@
 import importlib
 import inspect
 import itertools
+import logging
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any, Callable, TypeVar
 
 from accelerate import Accelerator
 from accelerate.utils import broadcast_object_list
 import torch
 import yaml
+from ignite.engine import Engine, Events
+from ignite.handlers import (
+    Checkpoint,
+    DiskSaver,
+    EarlyStopping,
+    create_lr_scheduler_with_warmup,
+)
+from ignite.handlers.clearml_logger import ClearMLSaver
+from ignite.handlers.fbresearch_logger import FBResearchLogger
+from ignite.handlers.param_scheduler import ParamScheduler
+from ignite.utils import setup_logger
 from omegaconf import OmegaConf
 from pydantic import BaseModel
 from torch import nn
+from torch.optim.lr_scheduler import LinearLR
 from torch.utils.data import DataLoader, Dataset, random_split
 
 from trainite.config.base import (
@@ -382,3 +395,138 @@ def create_run_dir(config: ProjectConfig, accelerator: Accelerator | None = None
 
     broadcast_object_list(run_dir, from_process=0)
     return Path(run_dir[0])  # type: ignore[arg-type]
+
+
+def attach_lr_scheduler(
+    engine: Engine,
+    optimizer: Any,
+    total_iters: int,
+    peak_lr: float,
+    warmup_fraction: float = 0.1,
+    min_warmup_iters: int = 2,
+) -> None:
+    """Attach a linear warm-up + linear decay learning-rate schedule to the engine.
+
+    The schedule has two phases:
+    1. **Warm-up** (first ``warmup_fraction`` of iterations): LR ramps linearly from 0 to `peak_lr`.
+    2. **Decay** (remaining iterations): LR decays linearly from `peak_lr` to 0.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.param_scheduler.create_lr_scheduler_with_warmup.html
+    """
+    warmup_iters = max(min_warmup_iters, int(warmup_fraction * total_iters))
+    linear_decay = LinearLR(
+        optimizer,
+        start_factor=1.0,
+        end_factor=0.0,
+        total_iters=total_iters - warmup_iters,
+    )
+    scheduler: ParamScheduler = create_lr_scheduler_with_warmup(
+        linear_decay,
+        warmup_start_value=0.0,
+        warmup_end_value=peak_lr,
+        warmup_duration=warmup_iters,
+    )
+    engine.add_event_handler(Events.ITERATION_COMPLETED, scheduler)
+
+
+def attach_early_stopping(
+    val_evaluator: Engine,
+    trainer_engine: Engine,
+    patience: int,
+    metric_name: str = "loss",
+    mode: str = "min",
+    min_delta: float = 0.0,
+) -> None:
+    """Stop training early when a validation metric stops improving.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.EarlyStopping.html#ignite.handlers.EarlyStopping
+    """
+    early_stopping = EarlyStopping(
+        patience=patience,
+        score_function=lambda engine: engine.state.metrics[metric_name],
+        trainer=trainer_engine,
+        min_delta=min_delta,
+        mode=mode,
+    )
+    val_evaluator.add_event_handler(Events.COMPLETED, early_stopping)
+
+
+def setup_training_checkpointing(
+    engine: Engine,
+    to_save: dict[str, Any],
+    save_handler: DiskSaver | ClearMLSaver,
+    filename_prefix: str = "last",
+    n_saved: int = 1,
+) -> Checkpoint:
+    """Save the latest state at the end of every epoch.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.Checkpoint.html#checkpoint
+    """
+    last_checkpoint = Checkpoint(
+        to_save=to_save,
+        save_handler=save_handler,
+        filename_prefix=filename_prefix,
+        n_saved=n_saved,
+        global_step_transform=lambda *_: engine.state.iteration,
+        filename_pattern="{filename_prefix}.{ext}",
+    )
+    engine.add_event_handler(Events.EPOCH_COMPLETED, last_checkpoint)
+    return last_checkpoint
+
+
+def setup_best_model_checkpoint(
+    engine: Engine,
+    val_evaluator: Engine,
+    to_save: dict[str, Any],
+    save_handler: DiskSaver | ClearMLSaver,
+    score_function: Callable,
+    score_name: str,
+    filename_prefix: str = "best",
+    n_saved: int = 1,
+) -> Checkpoint:
+    """Save the weights that achieve the best validation score during training.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.Checkpoint.html#checkpoint
+    """
+    checkpoint = Checkpoint(
+        to_save=to_save,
+        save_handler=save_handler,
+        filename_prefix=filename_prefix,
+        score_function=score_function,
+        score_name=score_name,
+        n_saved=n_saved,
+        global_step_transform=lambda *_: engine.state.iteration,
+        filename_pattern="{filename_prefix}.{ext}",
+    )
+    val_evaluator.add_event_handler(Events.COMPLETED, checkpoint)
+    return checkpoint
+
+
+def setup_console_logger(
+    run_dir: Path,
+    engine: Engine,
+    log_every_steps: int,
+    optimizer: Any,
+    output_transform: Callable[[Any], dict[str, Any]] | None = None,
+    logger_name: str = "trainer",
+    log_filename: str = "output.log",
+) -> logging.Logger:
+    """Attach a console (and file) logger to the training engine.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.fbresearch_logger.html#module-ignite.handlers.fbresearch_logger
+    """
+    logger = setup_logger(
+        logger_name,
+        level=logging.INFO,
+        filepath=str(run_dir / log_filename) if run_dir else None,
+        reset=True,
+    )
+    train_fb_logger = FBResearchLogger(logger=logger, show_output=True)
+    train_fb_logger.attach(
+        engine,
+        name="Train",
+        every=log_every_steps,
+        optimizer=optimizer,
+        output_transform=output_transform or (lambda output: {"loss": output["loss"].item()}),
+    )
+    return logger

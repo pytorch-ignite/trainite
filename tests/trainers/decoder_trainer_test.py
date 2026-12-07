@@ -385,6 +385,7 @@ def test_clearml_saver_is_used(
         mock_clearml_saver.return_value,
         score_function=mock.ANY,
         score_name="val_loss",
+        filename_prefix="best",
     )
 
     # Assert setup_training_checkpointing was called with the clearml saver
@@ -392,6 +393,7 @@ def test_clearml_saver_is_used(
         trainer.trainer,
         {"model": trainer.model, "optimizer": trainer.optimizer},
         mock_clearml_saver.return_value,
+        filename_prefix="last",
     )
 
 

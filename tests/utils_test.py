@@ -1,8 +1,12 @@
+import logging
 import os
 from pathlib import Path
 from unittest import mock
 import pytest
+import torch
 import yaml
+from ignite.engine import Engine, Events
+from ignite.handlers import DiskSaver
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,12 +21,17 @@ from trainite.config.base import (
     TrainerConfig,
 )
 from trainite.shared.utils import (
+    attach_early_stopping,
+    attach_lr_scheduler,
     create_accelerator,
     create_run_dir,
     get_target,
     instantiate,
     dump_config,
     load_config,
+    setup_best_model_checkpoint,
+    setup_console_logger,
+    setup_training_checkpointing,
 )
 
 
@@ -258,3 +267,47 @@ def test_loaded_list_config_can_be_dumped(tmp_path):
     dump_config(config, output)
 
     assert yaml.safe_load(output.read_text())["layer_types"] == ["sliding", "global"]
+
+
+def test_ignite_helpers_accept_custom_parameters(tmp_path):
+    param = torch.nn.Parameter(torch.tensor(1.0))
+    optimizer = torch.optim.SGD([param], lr=1e-2)
+    trainer_engine = Engine(lambda engine, batch: {"custom": torch.tensor(batch)})
+    val_engine = Engine(lambda engine, batch: batch)
+
+    attach_lr_scheduler(trainer_engine, optimizer, total_iters=10, peak_lr=0.1, warmup_fraction=0.5, min_warmup_iters=1)
+    attach_early_stopping(val_engine, trainer_engine, patience=1, metric_name="acc", mode="max")
+    saver = DiskSaver(dirname=str(tmp_path), require_empty=False)
+    last_ckpt = setup_training_checkpointing(trainer_engine, {"opt": optimizer}, saver, filename_prefix="ckpt_last")
+    best_ckpt = setup_best_model_checkpoint(
+        trainer_engine,
+        val_engine,
+        {"opt": optimizer},
+        saver,
+        score_function=lambda e: e.state.metrics["acc"],
+        score_name="acc",
+        filename_prefix="ckpt_best",
+    )
+    logger = setup_console_logger(
+        tmp_path,
+        trainer_engine,
+        log_every_steps=1,
+        optimizer=optimizer,
+        output_transform=lambda out: {"custom": out["custom"].item()},
+        logger_name="custom_trainer",
+        log_filename="custom.log",
+    )
+    try:
+        trainer_engine.run([2.0], max_epochs=1)
+        val_engine.state.metrics = {"acc": 0.9}
+        val_engine.fire_event(Events.COMPLETED)
+        assert (tmp_path / "ckpt_last.pt").exists()
+        assert (tmp_path / "ckpt_best.pt").exists()
+        assert (tmp_path / "custom.log").exists()
+        assert last_ckpt.filename_prefix == "ckpt_last"
+        assert best_ckpt.filename_prefix == "ckpt_best"
+    finally:
+        for h in list(logger.handlers):
+            h.close()
+            logger.removeHandler(h)
+        logging.shutdown()
