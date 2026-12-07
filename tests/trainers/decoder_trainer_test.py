@@ -27,7 +27,7 @@ from trainite.config.base import (
     TransformConfig,
 )
 from trainite.datasets.string_reverse import DatapointModel
-from trainite.trainers.decoder_trainer import Trainer, _flatten
+from trainite.trainers.decoder_trainer import Trainer, _flatten, generate_tokens
 from trainite.config.base import ProjectConfig, TrainerConfig
 from ignite.engine import Events
 from ignite.handlers import EarlyStopping
@@ -682,62 +682,59 @@ def test_decoder_trainer_grad_clip_norm(project_config):
     assert mock_clip.called
 
 
+class _FixedTokenModel(nn.Module):
+    def forward(self, x, attention_mask=None):
+        logits = torch.zeros(x.shape[0], x.shape[1], 10)
+        logits[:, -1, 7] = 100.0
+        return logits
+
+
 @pytest.mark.parametrize("temperature", [None, 1.0, 0.5])
-def test_decoder_trainer_generate(project_config, temperature):
-    trainer = create_trainer_from_config(project_config)
-    trainer.model.eval()
+@pytest.mark.parametrize("eos_token_id", [3, None])
+def test_generate_tokens(temperature, eos_token_id):
+    prompts = [
+        torch.tensor([5, 6], dtype=torch.long),
+        torch.tensor([9], dtype=torch.long),
+    ]
 
-    with mock.patch.object(trainer.model, "forward") as mock_forward:
-
-        def mock_forward_fn(x, attention_mask=None):
-            logits = torch.zeros(x.shape[0], x.shape[1], trainer.tokenizer.vocab_size, device=idist.device())
-            logits[:, -1, 7] = 100.0
-            return logits
-
-        mock_forward.side_effect = mock_forward_fn
-
-        prompts = [
-            torch.tensor([5, 6], dtype=torch.long, device=idist.device()),
-            torch.tensor([9], dtype=torch.long, device=idist.device()),
-        ]
-
-        generated = trainer.generate(prompts, max_new_tokens=1, temperature=temperature)
-        assert isinstance(generated, torch.Tensor)
-        # Shorter prompt is left-padded so both rows share the last column
-        assert generated[0].tolist() == [5, 6, 7]
-        assert generated[1].tolist() == [0, 9, 7]
+    generated = generate_tokens(
+        _FixedTokenModel(),
+        prompts,
+        max_new_tokens=1,
+        eos_token_id=eos_token_id,
+        pad_token_id=0,
+        temperature=temperature,
+    )
+    assert isinstance(generated, torch.Tensor)
+    # Shorter prompt is left-padded so both rows share the last column
+    assert generated[0].tolist() == [5, 6, 7]
+    assert generated[1].tolist() == [0, 9, 7]
 
 
-def test_decoder_trainer_generate_num_samples(project_config):
-    trainer = create_trainer_from_config(project_config)
-    trainer.model.eval()
+def test_generate_tokens_num_samples():
+    prompts = [
+        torch.tensor([5, 6], dtype=torch.long),
+        torch.tensor([9], dtype=torch.long),
+    ]
 
-    with mock.patch.object(trainer.model, "forward") as mock_forward:
-
-        def mock_forward_fn(x, attention_mask=None):
-            logits = torch.zeros(x.shape[0], x.shape[1], trainer.tokenizer.vocab_size, device=idist.device())
-            logits[:, -1, 7] = 100.0
-            return logits
-
-        mock_forward.side_effect = mock_forward_fn
-
-        prompts = [
-            torch.tensor([5, 6], dtype=torch.long),
-            torch.tensor([9], dtype=torch.long),
-        ]
-
-        generated = trainer.generate(prompts, max_new_tokens=1, num_samples=2)
-        # Rows are prompt-major: 2 samples of prompt 0, then 2 of prompt 1
-        assert generated.tolist() == [[5, 6, 7], [5, 6, 7], [0, 9, 7], [0, 9, 7]]
+    generated = generate_tokens(
+        _FixedTokenModel(),
+        prompts,
+        max_new_tokens=1,
+        eos_token_id=3,
+        pad_token_id=0,
+        num_samples=2,
+    )
+    # Rows are prompt-major: 2 samples of prompt 0, then 2 of prompt 1
+    assert generated.tolist() == [[5, 6, 7], [5, 6, 7], [0, 9, 7], [0, 9, 7]]
 
 
 @pytest.mark.parametrize("temperature", [0.0, -1.0])
-def test_decoder_trainer_generate_rejects_invalid_temperature(project_config, temperature):
-    trainer = create_trainer_from_config(project_config)
-    prompt = torch.tensor([5, 6], dtype=torch.long, device=idist.device())
+def test_generate_tokens_rejects_invalid_temperature(temperature):
+    prompt = torch.tensor([5, 6], dtype=torch.long)
 
     with pytest.raises(ValueError, match="temperature must be greater than 0"):
-        trainer.generate([prompt], max_new_tokens=1, temperature=temperature)
+        generate_tokens(SimpleModel(), [prompt], max_new_tokens=1, temperature=temperature)
 
 
 @pytest.mark.parametrize(

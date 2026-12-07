@@ -1,14 +1,25 @@
 import html
 import logging
+from pathlib import Path
+from typing import Any, Callable
 
 from accelerate import Accelerator
 import torch
 from ignite.engine import Engine, Events
-from ignite.handlers import DiskSaver
+from ignite.handlers import (
+    Checkpoint,
+    DiskSaver,
+    EarlyStopping,
+    create_lr_scheduler_with_warmup,
+)
 from ignite.handlers.clearml_logger import ClearMLSaver
+from ignite.handlers.fbresearch_logger import FBResearchLogger
 from ignite.handlers.logger_utils import setup_clearml_logging, setup_tb_logging
+from ignite.handlers.param_scheduler import ParamScheduler
 from ignite.metrics import Accuracy, Loss, Metric, RunningAverage
 from ignite.utils import setup_logger
+from torch import nn
+from torch.optim.lr_scheduler import LinearLR
 from torch.utils.data import DataLoader
 
 from trainite.config.base import (
@@ -17,17 +28,246 @@ from trainite.config.base import (
 )
 
 from trainite.shared.utils import (
-    attach_early_stopping,
-    attach_lr_scheduler,
     build_dataloaders,
     build_model,
     create_accelerator,
     create_run_dir,
     instantiate,
-    setup_best_model_checkpoint,
-    setup_console_logger,
-    setup_training_checkpointing,
 )
+
+
+def attach_lr_scheduler(
+    engine: Engine,
+    optimizer: Any,
+    total_iters: int,
+    peak_lr: float,
+) -> None:
+    """Attach a linear warm-up + linear decay learning-rate schedule to the engine.
+
+    The schedule has two phases:
+    1. **Warm-up** (first 10 % of iterations): LR ramps linearly from 0 to `peak_lr`.
+    2. **Decay** (remaining iterations): LR decays linearly from `peak_lr` to 0.
+
+    This is a common schedule for Transformer training.  The ``create_lr_scheduler_with_warmup``
+    helper from PyTorch-Ignite wraps a standard ``torch.optim.lr_scheduler`` and
+    fires after every iteration via ``Events.ITERATION_COMPLETED``.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.param_scheduler.create_lr_scheduler_with_warmup.html
+    """
+    # Reserve at least 2 iterations for warm-up even for very short training runs
+    warmup_iters = max(2, int(0.1 * total_iters))
+    linear_decay = LinearLR(
+        optimizer,
+        start_factor=1.0,
+        end_factor=0.0,
+        total_iters=total_iters - warmup_iters,
+    )
+    scheduler: ParamScheduler = create_lr_scheduler_with_warmup(
+        linear_decay,
+        warmup_start_value=0.0,
+        warmup_end_value=peak_lr,
+        warmup_duration=warmup_iters,
+    )
+    engine.add_event_handler(Events.ITERATION_COMPLETED, scheduler)
+
+
+def attach_early_stopping(
+    val_evaluator: Engine,
+    trainer_engine: Engine,
+    patience: int,
+) -> None:
+    """Stop training early when validation loss stops improving.
+
+    ``EarlyStopping`` from PyTorch-Ignite monitors a score function after each
+    validation run.  If the score does not improve for `patience` consecutive
+    validation epochs, it sends a termination signal to the trainer engine so
+    training stops gracefully without wasting compute.
+
+    The score function here returns the raw validation loss (positive value).
+    ``mode='min'`` tells ``EarlyStopping`` to treat *lower* scores as better,
+    so training stops when the loss stops decreasing.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.EarlyStopping.html#ignite.handlers.EarlyStopping
+    """
+    early_stopping = EarlyStopping(
+        patience=patience,
+        score_function=lambda engine: engine.state.metrics["loss"],
+        trainer=trainer_engine,
+        min_delta=0.0,
+        mode="min",
+    )
+    val_evaluator.add_event_handler(Events.COMPLETED, early_stopping)
+
+
+def setup_training_checkpointing(
+    engine: Engine,
+    to_save: dict[str, Any],
+    save_handler: DiskSaver | ClearMLSaver,
+) -> Checkpoint:
+    """Save the latest model and optimizer state at the end of every epoch.
+
+    Keeps only the single most recent checkpoint (``n_saved=1``) so disk usage
+    stays bounded.  The checkpoint can be used to resume training after an
+    interruption.
+
+    The filename pattern is ``last.pt`` (prefix=``last``, no score suffix).
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.Checkpoint.html#checkpoint
+    """
+    last_checkpoint = Checkpoint(
+        to_save=to_save,
+        save_handler=save_handler,
+        filename_prefix="last",
+        n_saved=1,
+        global_step_transform=lambda *_: engine.state.iteration,
+        filename_pattern="{filename_prefix}.{ext}",
+    )
+    engine.add_event_handler(Events.EPOCH_COMPLETED, last_checkpoint)
+    return last_checkpoint
+
+
+def setup_best_model_checkpoint(
+    engine: Engine,
+    val_evaluator: Engine,
+    to_save: dict[str, Any],
+    save_handler: DiskSaver | ClearMLSaver,
+    score_function: Callable,
+    score_name: str,
+) -> Checkpoint:
+    """Save the model that achieves the best validation score during training.
+
+    ``Checkpoint`` from PyTorch-Ignite compares the `score_function` result after
+    each validation run and overwrites the file only when the score improves, so
+    the saved file always contains the best weights seen so far.
+
+    Setting ``n_saved=1`` means at most one "best" checkpoint is kept on disk.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.Checkpoint.html#checkpoint
+    """
+    checkpoint = Checkpoint(
+        to_save=to_save,
+        save_handler=save_handler,
+        filename_prefix="best",
+        score_function=score_function,
+        score_name=score_name,
+        n_saved=1,
+        global_step_transform=lambda *_: engine.state.iteration,
+        filename_pattern="{filename_prefix}.{ext}",
+    )
+    val_evaluator.add_event_handler(Events.COMPLETED, checkpoint)
+    return checkpoint
+
+
+def setup_console_logger(
+    run_dir: Path,
+    engine: Engine,
+    log_every_steps: int,
+    optimizer: Any,
+) -> logging.Logger:
+    """Attach a console (and file) logger to the training engine.
+
+    Uses ``FBResearchLogger`` from PyTorch-Ignite which prints training progress
+    in a compact, human-readable format every `log_every_steps` iterations, similar
+    to the style used in Facebook Research's training scripts.
+
+    A ``logging.Logger`` writing to both stdout and ``<run_dir>/output.log`` is
+    returned so other parts of the code can reuse the same logger instance.
+
+    See: https://docs.pytorch.org/ignite/generated/ignite.handlers.fbresearch_logger.html#module-ignite.handlers.fbresearch_logger
+    """
+    logger = setup_logger(
+        "trainer",
+        level=logging.INFO,
+        filepath=str(run_dir / "output.log") if run_dir else None,
+        reset=True,
+    )
+    train_fb_logger = FBResearchLogger(logger=logger, show_output=True)
+    train_fb_logger.attach(
+        engine,
+        name="Train",
+        every=log_every_steps,
+        optimizer=optimizer,
+        output_transform=lambda output: {"loss": output["loss"].item()},
+    )
+    return logger
+
+
+@torch.no_grad()
+def generate_tokens(
+    model: nn.Module,
+    prompts: list[torch.Tensor],
+    max_new_tokens: int,
+    *,
+    eos_token_id: int | None = None,
+    pad_token_id: int = 0,
+    temperature: float | None = None,
+    num_samples: int = 1,
+) -> torch.Tensor:
+    """Generate text token IDs from variable-length prompts without requiring a Trainer."""
+    if temperature is not None and temperature <= 0:
+        raise ValueError("temperature must be greater than 0")
+    if num_samples < 1:
+        raise ValueError("num_samples must be at least 1")
+
+    model.eval()
+    device = next((p.device for p in model.parameters()), prompts[0].device if prompts else torch.device("cpu"))
+
+    # Left-pad (reverse -> pad_sequence -> reverse) so every row ends in the
+    # same column. Safe only for rotary positions: absolute/sinusoidal
+    # embeddings indexed by slot need right-padding or position_ids derived
+    # from the mask instead of the raw slot index.
+    expanded = [t for t in prompts for _ in range(num_samples)]
+    input_ids = (
+        torch.nn.utils.rnn.pad_sequence([t.flip(0) for t in expanded], batch_first=True, padding_value=pad_token_id)
+        .flip(1)
+        .to(device)
+    )
+    attention_mask = (
+        torch.nn.utils.rnn.pad_sequence(
+            [torch.ones_like(t, dtype=torch.long).flip(0) for t in expanded],
+            batch_first=True,
+            padding_value=0,
+        )
+        .flip(1)
+        .to(device)
+    )
+
+    generated = input_ids
+    for _ in range(max_new_tokens):
+        logits = model(generated, attention_mask=attention_mask)
+        # Take the logits at the last position — this is the prediction for the next token
+        next_token_logits = logits[:, -1, :]
+        # None -> greedy argmax; else sample from softmax(logits / temperature)
+        if temperature is None:
+            next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
+        else:
+            next_token = torch.multinomial(torch.softmax(next_token_logits / temperature, dim=-1), num_samples=1)
+        if eos_token_id is not None:
+            # If a sequence already ended (last token is EOS), keep emitting EOS
+            # so the sequence stays frozen while other sequences in the batch finish
+            eos_mask = generated[:, -1:].eq(eos_token_id)
+            next_token = torch.where(eos_mask, torch.tensor(eos_token_id, device=device), next_token)
+        generated = torch.cat([generated, next_token], dim=-1)
+
+        # Extend the attention mask by one column for the newly appended token
+        next_mask = torch.ones((attention_mask.shape[0], 1), dtype=attention_mask.dtype, device=device)
+        if eos_token_id is not None:
+            # Once a sequence has emitted EOS we keep re-emitting it (above) and
+            # mask the appended token out of attention, so a finished sequence
+            # stays frozen while the rest of the batch keeps generating.
+            already_ended = generated[:, -2:-1].eq(eos_token_id)
+            next_mask = torch.where(
+                already_ended,
+                torch.tensor(0, dtype=attention_mask.dtype, device=device),
+                next_mask,
+            )
+        attention_mask = torch.cat([attention_mask, next_mask], dim=-1)
+
+        # Stop early if every sequence in the batch has produced EOS
+        if eos_token_id is not None and generated[:, -1].eq(eos_token_id).all():
+            break
+
+    return generated
 
 
 def _flatten(output: dict[str, torch.Tensor], ignore_index: int = -100) -> tuple[torch.Tensor, torch.Tensor]:
@@ -158,10 +398,18 @@ class Trainer:
         if self.trainer_config.early_stopping_patience is not None:
             attach_early_stopping(self.val_evaluator, self.trainer, self.trainer_config.early_stopping_patience)
 
-        # Define validation scoring function for best model
-        def score_function(engine_val):
-            loss = engine_val.state.metrics["loss"]
-            return -loss
+        self._setup_experiment_logging()
+        # Attach inference logger if inference logging is enabled
+        if self.inference_every_epochs is not None:
+            self.attach_inference_logger()
+
+    def _setup_experiment_logging(self) -> None:
+        """Configure TensorBoard/ClearML logging and checkpoint savers on rank 0."""
+        self.exp_logger = None
+        self.best_checkpoint = None
+        self.last_checkpoint = None
+        if not self.accelerator.is_main_process:
+            return
 
         evaluators = {"training": self.train_evaluator, "validation": self.val_evaluator}
         if self.test_loader:
@@ -175,57 +423,44 @@ class Trainer:
             "trainer_metric_names": ["batch_loss"],
             "evaluator_metric_names": ["loss", "token_accuracy"],
         }
-        self.exp_logger = None
-        if self.accelerator.is_main_process:
-            if config.logger == "clearml":
-                self.exp_logger = setup_clearml_logging(
-                    **logging_kwargs,
-                    project_name=config.project_name,
-                    task_name=self.run_dir.name,
-                )
-                self.exp_logger.get_task().upload_artifact(
-                    name="config.yaml", artifact_object=str(self.run_dir / "config.yaml")
-                )
-            else:
-                self.exp_logger = setup_tb_logging(
-                    output_path=str(self.run_dir / "tensorboard"),
-                    **logging_kwargs,
-                )
-
-        # Setup save handler and checkpointing on main process only
-        if self.accelerator.is_main_process:
-            if config.logger == "clearml":
-                # Keep local checkpoints in run_dir; ClearML uses its configured output_uri for optional uploads.
-                save_handler = ClearMLSaver(
-                    logger=self.exp_logger,
-                    dirname=str(self.run_dir),
-                    output_uri=True,
-                    require_empty=False,
-                )
-            else:
-                save_handler = DiskSaver(dirname=str(self.run_dir), require_empty=False)
-
-            # Unwrap model before checkpointing to save clean weights without distributed ('module.') prefixes
-            unwrapped_model: torch.nn.Module = self.accelerator.unwrap_model(self.model)
-            self.best_checkpoint = setup_best_model_checkpoint(
-                self.trainer,
-                self.val_evaluator,
-                {"model": unwrapped_model, "optimizer": self.optimizer},
-                save_handler,
-                score_function=score_function,
-                score_name="val_loss",
+        if self.config.logger == "clearml":
+            self.exp_logger = setup_clearml_logging(
+                **logging_kwargs,
+                project_name=self.config.project_name,
+                task_name=self.run_dir.name,
             )
-            self.last_checkpoint = setup_training_checkpointing(
-                self.trainer,
-                {"model": unwrapped_model, "optimizer": self.optimizer},
-                save_handler,
+            self.exp_logger.get_task().upload_artifact(
+                name="config.yaml", artifact_object=str(self.run_dir / "config.yaml")
+            )
+            # Keep local checkpoints in run_dir; ClearML uses its configured output_uri for optional uploads.
+            save_handler: DiskSaver | ClearMLSaver = ClearMLSaver(
+                logger=self.exp_logger,
+                dirname=str(self.run_dir),
+                output_uri=True,
+                require_empty=False,
             )
         else:
-            self.best_checkpoint = None
-            self.last_checkpoint = None
-        # Attach inference logger if inference logging is enabled
-        if self.inference_every_epochs is not None:
-            self.attach_inference_logger()
+            self.exp_logger = setup_tb_logging(
+                output_path=str(self.run_dir / "tensorboard"),
+                **logging_kwargs,
+            )
+            save_handler = DiskSaver(dirname=str(self.run_dir), require_empty=False)
+
+        # Unwrap model before checkpointing to save clean weights without distributed ('module.') prefixes
+        unwrapped_model: torch.nn.Module = self.accelerator.unwrap_model(self.model)
+        self.best_checkpoint = setup_best_model_checkpoint(
+            self.trainer,
+            self.val_evaluator,
+            {"model": unwrapped_model, "optimizer": self.optimizer},
+            save_handler,
+            score_function=lambda engine_val: -engine_val.state.metrics["loss"],
+            score_name="val_loss",
+        )
+        self.last_checkpoint = setup_training_checkpointing(
+            self.trainer,
+            {"model": unwrapped_model, "optimizer": self.optimizer},
+            save_handler,
+        )
 
     def _train_step(self, engine: Engine, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Run a single training iteration: forward pass, loss, backward, optimizer step.
@@ -517,75 +752,13 @@ class Trainer:
             Tensor containing the full token IDs (prompt + newly generated tokens)
             of shape (batch * num_samples, padded_prompt_len + new_tokens).
         """
-        if temperature is not None and temperature <= 0:
-            raise ValueError("temperature must be greater than 0")
-        if num_samples < 1:
-            raise ValueError("num_samples must be at least 1")
         unwrapped_model = self.accelerator.unwrap_model(self.model)
-        unwrapped_model.eval()
-
-        eos_id = self.tokenizer.eos_token_id
-        pad_token_id = getattr(self.tokenizer, "pad_token_id", 0)
-
-        # Left-pad (reverse -> pad_sequence -> reverse) so every row ends in the
-        # same column. Safe only for rotary positions: absolute/sinusoidal
-        # embeddings indexed by slot need right-padding or position_ids derived
-        # from the mask instead of the raw slot index.
-        expanded = [t for t in prompts for _ in range(num_samples)]
-        input_ids = (
-            torch.nn.utils.rnn.pad_sequence([t.flip(0) for t in expanded], batch_first=True, padding_value=pad_token_id)
-            .flip(1)
-            .to(self.device)
+        return generate_tokens(
+            unwrapped_model,
+            prompts,
+            max_new_tokens,
+            eos_token_id=self.tokenizer.eos_token_id,
+            pad_token_id=getattr(self.tokenizer, "pad_token_id", 0),
+            temperature=temperature,
+            num_samples=num_samples,
         )
-        attention_mask = (
-            torch.nn.utils.rnn.pad_sequence(
-                [torch.ones_like(t, dtype=torch.long).flip(0) for t in expanded],
-                batch_first=True,
-                padding_value=0,
-            )
-            .flip(1)
-            .to(self.device)
-        )
-
-        device = self.device
-        generated = input_ids
-
-        for _ in range(max_new_tokens):
-            logits = unwrapped_model(generated, attention_mask=attention_mask)
-            # Take the logits at the last position — this is the prediction for the next token
-            next_token_logits = logits[:, -1, :]
-            # None -> greedy argmax; else sample from softmax(logits / temperature)
-            if temperature is None:
-                next_token = torch.argmax(next_token_logits, dim=-1, keepdim=True)
-            else:
-                next_token = torch.multinomial(torch.softmax(next_token_logits / temperature, dim=-1), num_samples=1)
-            if eos_id is not None:
-                # If a sequence already ended (last token is EOS), keep emitting EOS
-                # so the sequence stays frozen while other sequences in the batch finish
-                eos_mask = generated[:, -1:].eq(eos_id)
-                next_token = torch.where(eos_mask, torch.tensor(eos_id, device=device), next_token)
-            generated = torch.cat([generated, next_token], dim=-1)
-
-            # Extend the attention mask by one column for the newly appended token
-            next_mask = torch.ones(
-                (attention_mask.shape[0], 1),
-                dtype=attention_mask.dtype,
-                device=device,
-            )
-
-            # Once a sequence has emitted EOS we keep re-emitting it (above) and
-            # mask the appended token out of attention, so a finished sequence
-            # stays frozen while the rest of the batch keeps generating.
-            already_ended = generated[:, -2:-1].eq(eos_id)
-            next_mask = torch.where(
-                already_ended,
-                torch.tensor(0, dtype=attention_mask.dtype, device=device),
-                next_mask,
-            )
-            attention_mask = torch.cat([attention_mask, next_mask], dim=-1)
-
-            # Stop early if every sequence in the batch has produced EOS
-            if generated[:, -1].eq(eos_id).all():
-                break
-
-        return generated
