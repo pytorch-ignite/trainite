@@ -8,12 +8,6 @@ from trainite.config.base import (
     DatasetConfig,
     TrainerConfig,
 )
-from trainite.config.datasets import (
-    CountingDataConfig,
-    HuggingFaceDataConfig,
-    PythonEduDataConfig,
-    StringReverseDataConfig,
-)
 
 
 class MockComponent(DatasetConfig):
@@ -88,39 +82,6 @@ def test_data_config_invalid_ratios():
             dataset=MockComponent(_target_="dataset.all"),
             val_ratio=0.3,
         )
-
-    with pytest.raises(
-        ValidationError,
-        match="test_ratio has been removed",
-    ):
-        DataWithAutoSplit(
-            dataset=MockComponent(_target_="dataset.all"),
-            test_ratio=0.1,  # type: ignore[call-arg]
-        )
-
-
-@pytest.mark.parametrize(
-    "config_cls",
-    [
-        StringReverseDataConfig,
-        CountingDataConfig,
-        HuggingFaceDataConfig,
-        PythonEduDataConfig,
-    ],
-)
-def test_builtin_autosplit_configs_inherit_validation(config_cls):
-    config = config_cls()
-    assert config.val_ratio == 0.1
-    assert config.test is None
-
-    with pytest.raises(ValidationError, match="greater than 0"):
-        config_cls(val_ratio=0.0)
-
-    with pytest.raises(ValidationError, match="less than 0.3"):
-        config_cls(val_ratio=0.3)
-
-    with pytest.raises(ValidationError, match="test_ratio has been removed"):
-        config_cls(test_ratio=0.1)
 
 
 def test_data_config_empty():

@@ -1,4 +1,3 @@
-import importlib
 import inspect
 import itertools
 import logging
@@ -33,33 +32,12 @@ from trainite.config.base import (
     DataConfigBase,
     DataWithAutoSplit,
     ProjectConfig,
+    dump_config,
+    get_target,
 )
 from trainite.datasets.transformed import TransformedDataset
 
 T = TypeVar("T", bound=BaseModel)
-
-
-def get_target(target_path: str) -> Any:
-    """Resolve a dotted import path to a Python class or function.
-
-    Trainite uses a ``_target_`` key in config files (e.g.
-    ``_target_: trainite.models.transformer.TransformerModel``) to specify which
-    class or function should be instantiated at runtime without hard-coding the
-    import.  This function performs that resolution by splitting the path on the
-    last dot, importing the module, and returning the named attribute.
-    """
-    if not target_path:
-        raise ValueError("The '_target_' key must not be empty.")
-
-    try:
-        # Split 'module.submodule.ClassName' into 'module.submodule' and 'ClassName'
-        module_path, symbol_name = target_path.rsplit(".", 1)
-        module = importlib.import_module(module_path)
-        target_symbol = getattr(module, symbol_name)
-    except (ValueError, ImportError, AttributeError) as e:
-        raise ImportError(f"Could not locate target '{target_path}': {e}") from e
-
-    return target_symbol
 
 
 def _inject_if_accepted(target_symbol: Any, *, allow_var_kwargs: bool = True, **candidates: Any) -> dict[str, Any]:
@@ -124,15 +102,6 @@ def load_yaml(path: str | Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Config file must contain a mapping")
     return data
-
-
-def dump_yaml(data: dict[str, object], path: str | Path) -> None:
-    Path(path).write_text(yaml.safe_dump(data, sort_keys=False))
-
-
-def dump_config(config: BaseModel, path: str | Path) -> None:
-    data = config.model_dump(by_alias=True, polymorphic_serialization=True)
-    dump_yaml(data, path)
 
 
 def load_config(path: str | Path, config_cls: type[T]) -> T:
@@ -354,6 +323,27 @@ def create_dataloader(
     return DataLoader(dataset, shuffle=shuffle, collate_fn=collate_fn, **dl_kwargs)
 
 
+def _loader_from_split(
+    split_config: Any,
+    tokenizer: Any,
+    collate_fn_target: str | None = None,
+    pack: bool = False,
+    pack_max_seq_len: int | None = None,
+    ignore_index: int = -100,
+) -> DataLoader:
+    """Build a DataLoader from a single split config."""
+    ds = build_dataset(split_config.dataset, split_config.transform, tokenizer)
+    return create_dataloader(
+        ds,
+        split_config.dataloader,
+        tokenizer,
+        collate_fn_target=collate_fn_target,
+        pack=pack,
+        max_seq_len=pack_max_seq_len if pack else None,
+        ignore_index=ignore_index,
+    )
+
+
 def _loaders_from_splits(
     data_config: DataConfigBase,
     tokenizer: Any,
@@ -361,25 +351,23 @@ def _loaders_from_splits(
     pack: bool = False,
     pack_max_seq_len: int | None = None,
     ignore_index: int = -100,
-) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build DataLoaders from explicitly defined train/val/test split configs."""
-
-    def _make(split_config: Any, *, use_pack: bool = False) -> DataLoader:
-        ds = build_dataset(split_config.dataset, split_config.transform, tokenizer)
-        return create_dataloader(
-            ds,
-            split_config.dataloader,
+) -> tuple[DataLoader, DataLoader]:
+    """Build train/val DataLoaders from explicitly defined split configs."""
+    return (
+        _loader_from_split(
+            data_config.train,
             tokenizer,
             collate_fn_target=collate_fn_target,
-            pack=use_pack,
-            max_seq_len=pack_max_seq_len if use_pack else None,
+            pack=pack,
+            pack_max_seq_len=pack_max_seq_len,
             ignore_index=ignore_index,
-        )
-
-    return (
-        _make(data_config.train, use_pack=pack),
-        _make(data_config.val),
-        _make(data_config.test) if data_config.test else None,
+        ),
+        _loader_from_split(
+            data_config.val,
+            tokenizer,
+            collate_fn_target=collate_fn_target,
+            ignore_index=ignore_index,
+        ),
     )
 
 
@@ -391,8 +379,8 @@ def _loaders_from_ratios(
     pack: bool = False,
     pack_max_seq_len: int | None = None,
     ignore_index: int = -100,
-) -> tuple[DataLoader, DataLoader, DataLoader | None]:
-    """Build train/val DataLoaders by ratio and an optional standalone test DataLoader."""
+) -> tuple[DataLoader, DataLoader]:
+    """Build train/val DataLoaders by randomly splitting a single dataset by ratio."""
     dataset = build_dataset(data_config.dataset, data_config.transform, tokenizer)
     total_len = len(dataset)  # type: ignore
 
@@ -425,24 +413,7 @@ def _loaders_from_ratios(
         collate_fn_target=collate_fn_target,
         ignore_index=ignore_index,
     )
-
-    test_loader = None
-    if data_config.test is not None:
-        test_ds = build_dataset(
-            data_config.test.dataset,
-            data_config.test.transform,
-            tokenizer,
-        )
-        test_loader = create_dataloader(
-            test_ds,
-            data_config.test.dataloader,
-            tokenizer,
-            shuffle=False,
-            collate_fn_target=collate_fn_target,
-            ignore_index=ignore_index,
-        )
-
-    return train_loader, val_loader, test_loader
+    return train_loader, val_loader
 
 
 def build_dataloaders(
@@ -460,15 +431,26 @@ def build_dataloaders(
     loader over the training split for consistent evaluation metrics; otherwise it is ``None``.
     """
     if isinstance(data_config, DataWithAutoSplit):
-        train_loader, val_loader, test_loader = _loaders_from_ratios(
+        train_loader, val_loader = _loaders_from_ratios(
             data_config, tokenizer, seed, collate_fn_target, pack, pack_max_seq_len, ignore_index
         )
         train_dl = data_config.dataloader
     else:
-        train_loader, val_loader, test_loader = _loaders_from_splits(
+        train_loader, val_loader = _loaders_from_splits(
             data_config, tokenizer, collate_fn_target, pack, pack_max_seq_len, ignore_index
         )
         train_dl = data_config.train.dataloader
+
+    test_loader = (
+        _loader_from_split(
+            data_config.test,
+            tokenizer,
+            collate_fn_target=collate_fn_target,
+            ignore_index=ignore_index,
+        )
+        if data_config.test is not None
+        else None
+    )
 
     train_eval_loader = (
         create_dataloader(
