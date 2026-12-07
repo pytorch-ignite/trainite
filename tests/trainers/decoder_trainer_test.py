@@ -26,7 +26,7 @@ from trainite.config.base import (
     DatasetConfig,
     TransformConfig,
 )
-from trainite.trainers.decoder_trainer import Trainer, _flatten
+from trainite.trainers.decoder_trainer import CausalLMCrossEntropyLoss, Trainer, _flatten
 from trainite.config.base import ProjectConfig, TrainerConfig
 from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
 from trainite.config.loss import Gemma4MoELoss
@@ -36,7 +36,6 @@ from trainite.datasets.string_reverse import (
     PromptCompletionTransform,
     StringReverseDataset,
 )
-from trainite.models.basic_transformer import CausalLMCrossEntropyLoss
 from trainite.models.gemma4_moe import Gemma4MoEModel, GemmaMoECausalLMLoss, load_balancing_loss
 from trainite.models.rope_transformer import RoPETransformerModel
 from trainite.preprocessors.char_tokenizer import CharTokenizer
@@ -630,7 +629,7 @@ def test_setup_inference_and_log_success(project_config, temp_run_dir):
         GenerativeModel,
         vocab_size=10,
         hidden_size=8,
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
     )
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
@@ -658,7 +657,7 @@ def test_log_inference_passes_temperature(project_config, temp_run_dir):
         GenerativeModel,
         vocab_size=10,
         hidden_size=8,
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
     )
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
@@ -967,7 +966,7 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
         project_name="pack_test",
         preprocessor=cc(CharTokenizer, charset="@alpha"),
         model=RoPETransformerModelConfig(
-            collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+            collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
             hidden_size=16,
             num_layers=1,
             num_heads=2,
@@ -1003,7 +1002,7 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
 def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_config):
     project_config.model = cc(
         RoPETransformerModel,
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
+        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
         hidden_size=16,
         num_layers=1,
         num_heads=2,

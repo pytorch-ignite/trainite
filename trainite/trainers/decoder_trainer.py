@@ -1,5 +1,6 @@
 import html
 import logging
+from typing import Any
 
 from accelerate import Accelerator
 import torch
@@ -9,6 +10,8 @@ from ignite.handlers.clearml_logger import ClearMLSaver
 from ignite.handlers.logger_utils import setup_clearml_logging, setup_tb_logging
 from ignite.metrics import Accuracy, Loss, Metric, RunningAverage
 from ignite.utils import setup_logger
+from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
 from trainite.config.base import (
@@ -601,3 +604,98 @@ class Trainer:
                 break
 
         return generated
+
+
+class CausalLMCrossEntropyLoss(nn.CrossEntropyLoss):
+    """Cross-entropy for logits with vocabulary in the last dimension."""
+
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return super().forward(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+
+
+class CausalLMCollateFn:
+    """Collate causal-LM items with optional First-Fit Decreasing sequence packing.
+
+    Contract:
+        - ``pack=False``: left-pads ``input_ids``, ``attention_mask``, ``labels``.
+        - ``pack=True``: bin-packs items up to ``max_seq_len`` (right-padded) and
+          adds ``position_ids`` resetting from ``0`` per packed sequence.
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        pack: bool = False,
+        max_seq_len: int | None = None,
+        ignore_index: int = -100,
+    ) -> None:
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        self.pad_token_id = pad_id if pad_id is not None else 0
+        self.ignore_index = ignore_index
+        self.pack = pack
+        self.max_seq_len = max_seq_len
+
+    def __call__(self, batch: list[Any]) -> dict[str, torch.Tensor]:
+        if not self.pack:
+            return {
+                "input_ids": pad_sequence(
+                    [x.train_input_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.pad_token_id,
+                    padding_side="left",
+                ),
+                "attention_mask": pad_sequence(
+                    [x.attention_mask for x in batch],
+                    batch_first=True,
+                    padding_value=0,
+                    padding_side="left",
+                ),
+                "labels": pad_sequence(
+                    [x.train_label_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.ignore_index,
+                    padding_side="left",
+                ),
+            }
+
+        max_item_len = max(len(x.train_input_ids) for x in batch)
+        if self.max_seq_len is not None and max_item_len > self.max_seq_len:
+            raise ValueError(f"Item length {max_item_len} exceeds pack max_seq_len={self.max_seq_len}.")
+        cap = self.max_seq_len if self.max_seq_len is not None else max_item_len
+
+        bins: list[list[Any]] = []
+        bin_lens: list[int] = []
+        for item in sorted(batch, key=lambda x: len(x.train_input_ids), reverse=True):
+            n = len(item.train_input_ids)
+            for idx, used in enumerate(bin_lens):
+                if used + n <= cap:
+                    bins[idx].append(item)
+                    bin_lens[idx] += n
+                    break
+            else:
+                bins.append([item])
+                bin_lens.append(n)
+
+        pos_range = torch.arange(max_item_len, dtype=torch.long)
+        return {
+            "input_ids": pad_sequence(
+                [torch.cat([x.train_input_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.pad_token_id,
+            ),
+            "attention_mask": pad_sequence(
+                [torch.cat([x.attention_mask for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
+            "labels": pad_sequence(
+                [torch.cat([x.train_label_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.ignore_index,
+            ),
+            "position_ids": pad_sequence(
+                [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
+        }

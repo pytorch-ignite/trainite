@@ -235,10 +235,3 @@ class BasicTransformerModel(nn.Module):
             x = block(x, padding_mask=padding_mask)
         x = self.norm(x)
         return self.proj(x)
-
-
-class CausalLMCrossEntropyLoss(nn.CrossEntropyLoss):
-    """Cross-entropy for logits with vocabulary in the last dimension."""
-
-    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        return super().forward(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))

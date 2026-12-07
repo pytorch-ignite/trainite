@@ -19,7 +19,7 @@ preprocessor:
 
 model:
   _target_: models.rope_transformer.RoPETransformerModel
-  collate_fn_target: models.rope_transformer.CausalLMCollateFn
+  collate_fn_target: trainer.CausalLMCollateFn
   hidden_size: 64
   num_layers: 2
   num_heads: 2
@@ -32,7 +32,7 @@ optimizer:
   lr: 0.0003
 
 loss:
-  _target_: models.rope_transformer.CausalLMCrossEntropyLoss
+  _target_: trainer.CausalLMCrossEntropyLoss
   ignore_index: -100
 
 data:
@@ -87,11 +87,11 @@ The `preprocessor`, `model`, `optimizer`, `loss`, and dataset/transform blocks a
 Common starter options are a character tokenizer (`preprocessors.char_tokenizer.CharTokenizer`)
 or GPT-2 tokenizer loader (`preprocessors.gpt2_tokenizer.load_gpt2_tokenizer`), depending on dataset choice.
 
-**`model`** — Model architecture and hyperparameters. The `_target_` points to the model class (such as `models.rope_transformer.RoPETransformerModel`); constructor arguments like `hidden_size`, `num_layers`, and `num_heads` are passed through. You can also specify `collate_fn_target` (e.g. `models.rope_transformer.CausalLMCollateFn`) to configure the custom batch collation function used by the data loaders.
+**`model`** — Model architecture and hyperparameters. The `_target_` points to the model class (such as `models.rope_transformer.RoPETransformerModel`); constructor arguments like `hidden_size`, `num_layers`, and `num_heads` are passed through. You can also specify `collate_fn_target` (e.g. `trainer.CausalLMCollateFn`) to configure the custom batch collation function used by the data loaders.
 
 **`optimizer`** — Defaults to `torch.optim.AdamW` with `lr=0.001` if not specified.
 
-**`loss`** — Defaults to the primary model’s loss wrapper with `ignore_index=-100` if not specified. Point `_target_` at a custom loss (defined next to its model or in an installed package) to override it; remaining keys are passed to its constructor. Custom losses receive unflattened model outputs and labels. When generating multiple models, the primary model selects the default loss. If you switch the model later, update the loss target to the class in that model’s file too.
+**`loss`** — Defaults to `trainer.CausalLMCrossEntropyLoss` (or the primary model’s custom loss such as `GemmaMoECausalLMLoss`) with `ignore_index=-100` if not specified. Point `_target_` at a custom loss to override it; remaining keys are passed to its constructor. Custom losses receive unflattened model outputs and labels.
 
 **`data`** — Datasets, transforms, and dataloaders. Trainite supports two ways to set up your data splits:
 

@@ -19,8 +19,8 @@ from trainite.config.base import (
     SplitConfig,
     TrainerConfig,
 )
+from trainite.trainers.decoder_trainer import CausalLMCollateFn
 from trainite.shared.utils import (
-    CausalLMCollateFn,
     create_accelerator,
     create_run_dir,
     get_target,
