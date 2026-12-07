@@ -13,6 +13,7 @@ from trainite import __version__ as TRAINITE_VERSION
 from trainite.config.base import (
     OutputConfig,
     ProjectConfig,
+    dump_config,
 )
 from trainite.config.registry import (
     REGISTRY,
@@ -27,7 +28,6 @@ from trainite.config.registry import (
     DEFAULT_DATASET,
     DEFAULT_TRAINER,
 )
-from trainite.shared.utils import dump_config
 
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]

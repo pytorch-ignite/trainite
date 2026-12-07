@@ -405,14 +405,12 @@ def test_import_without_dependencies() -> None:
     successfully.
     """
     code = (
-        "import importlib, sys\n"
-        "orig_import = importlib.import_module\n"
-        "def my_import(name, package=None):\n"
-        "    if name in ('torch', 'ignite') or "
-        "(package and package.startswith(('torch', 'ignite'))):\n"
-        "        raise ImportError(f'Mocked ImportError for {name}')\n"
-        "    return orig_import(name, package)\n"
-        "importlib.import_module = my_import\n"
+        "import sys\n"
+        "class Blocker:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in ('torch', 'ignite', 'accelerate'):\n"
+        "            raise ImportError(f'Blocked {name}')\n"
+        "sys.meta_path.insert(0, Blocker())\n"
         "import trainite\n"
         "import trainite.cli.main\n"
     )
