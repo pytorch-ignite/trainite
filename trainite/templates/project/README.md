@@ -199,12 +199,16 @@ Define a single dataset and `val_ratio`. Trainite will split it randomly (with a
 data:
   dataset:
     _target_: ...
+  transform:  # optional
+    _target_: ...
   val_ratio: 0.1
   dataloader:
     batch_size: 32
   # Optional standalone test split:
   # test:
   #   dataset:
+  #     _target_: ...
+  #   transform:  # optional
   #     _target_: ...
   #   dataloader:
   #     batch_size: 32
