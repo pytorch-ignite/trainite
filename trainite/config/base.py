@@ -104,6 +104,10 @@ class ProjectConfig(BaseModel):
     seed: int = 42
     device: str | None = None
 
+    def __str__(self) -> str:
+        data = self.model_dump(by_alias=True, polymorphic_serialization=True)
+        return yaml.safe_dump(data, sort_keys=False, width=100).rstrip()
+
 
 def get_target(target_path: str) -> Any:
     """Resolve a dotted import path to a Python class or function.
