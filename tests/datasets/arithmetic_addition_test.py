@@ -149,25 +149,16 @@ def test_library_config_uses_separate_ood_test():
     assert _raw_dataset(test_loader).max_digits == 5
 
 
-def test_library_config_can_use_in_distribution_test():
-    """Setting test=None keeps the older single-pool train/val/test split."""
+def test_library_config_can_omit_test():
+    """Setting test=None runs train/val auto-split without a test loader."""
     from trainite.config.datasets import ArithmeticAdditionDataConfig
     from trainite.shared.utils import build_dataloaders
 
-    config = ArithmeticAdditionDataConfig(test=None, test_ratio=0.1)
+    config = ArithmeticAdditionDataConfig(test=None)
     train_loader, _, val_loader, test_loader = build_dataloaders(config, CharTokenizer(), seed=config.dataset.seed)
 
-    train, val, test = train_loader.dataset, val_loader.dataset, test_loader.dataset
-    # One pool, three disjoint index ranges.
-    assert train.dataset is val.dataset is test.dataset
+    train, val = train_loader.dataset, val_loader.dataset
+    assert train.dataset is val.dataset
     assert set(train.indices).isdisjoint(val.indices)
-    assert set(train.indices).isdisjoint(test.indices)
-    assert set(val.indices).isdisjoint(test.indices)
-    assert (len(train), len(val), len(test)) == (8000, 1000, 1000)
-
-
-def test_explicit_test_requires_zero_test_ratio():
-    from trainite.config.datasets import ArithmeticAdditionDataConfig
-
-    with pytest.raises(ValueError, match="test_ratio must be 0"):
-        ArithmeticAdditionDataConfig(test_ratio=0.1)
+    assert (len(train), len(val)) == (9000, 1000)
+    assert test_loader is None

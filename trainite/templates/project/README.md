@@ -194,17 +194,26 @@ data:
 ```
 
 #### Option 2: Automatic Splitting
-Define a single dataset and split ratios. Trainite will split it randomly (with a fixed seed).
+Define a single dataset and `val_ratio`. Trainite will split it randomly (with a fixed seed) into `train` and `val`. You can also optionally provide a standalone `test` split with its own `dataset`, optional `transform`, and `dataloader`.
 ```yaml
 data:
   dataset:
     _target_: ...
-  test_ratio: 0.1
+  transform:  # optional
+    _target_: ...
   val_ratio: 0.1
   dataloader:
     batch_size: 32
+  # Optional standalone test split:
+  # test:
+  #   dataset:
+  #     _target_: ...
+  #   transform:  # optional
+  #     _target_: ...
+  #   dataloader:
+  #     batch_size: 32
 ```
-*Note: In Option 2, the training split defaults to `shuffle: true`, while others default to `shuffle: false`.*
+*Note: In Option 2, the training split defaults to `shuffle: true`, while `val` and `test` default to `shuffle: false`.*
 
 ### Adding Configuration Parameters
 1. Add the parameter to `config.yaml`.

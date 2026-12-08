@@ -6,7 +6,7 @@ Python-Edu samples contain a `text` field with Python source code. The built-in 
 
 ## Configure the dataset
 
-The dataset contains a `train` split. Trainite uses `DataWithAutoSplit` to automatically create the `train`, `val`, and `test` splits.
+The dataset contains a `train` split. Trainite uses `DataWithAutoSplit` to automatically create the `train` and `val` splits.
 
 ```yaml
 data:
@@ -16,11 +16,10 @@ data:
 
 The default split ratios are:
 
-* **train:** 80%
+* **train:** 90%
 * **val:** 10%
-* **test:** 10%
 
-The ratios can be configured through `test_ratio` and `val_ratio`.
+The validation split size can be configured through `val_ratio`. No `test` split is created by default; add a standalone `test` block (with its own `dataset`, optional `transform`, and `dataloader`) in `config.yaml` if you want test evaluation.
 
 `path` is passed to Hugging Face `datasets.load_dataset`.
 

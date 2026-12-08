@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict
 
-from trainite.shared.utils import get_target
+from trainite.config.base import get_target
 
 
 class ComponentSpec(BaseModel):

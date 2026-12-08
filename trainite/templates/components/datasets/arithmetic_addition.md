@@ -32,7 +32,7 @@ The dataset itself only generates one flat, deterministic pool of unique problem
 
 * **train / val** are drawn from one shared pool with `random_split`, so they can never overlap.
 * **test** is a separate pool by default, configured with longer operands (5 digits) and a different seed. This is the out-of-distribution (OOD) evaluation used by the example.
-* Set `test: null` (and a non-zero `test_ratio`) to get an in-distribution test split from the same pool instead.
+* Set `test: null` to skip test evaluation, or customize `test` (e.g. with the same digit range and a different seed) for an in-distribution test split.
 
 ## Config knobs
 
@@ -69,7 +69,6 @@ data:
     _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
     ignore_index: -100
   val_ratio: 0.1
-  test_ratio: 0.0
   test:
     dataset:
       _target_: dataset_impl.arithmetic_addition.ArithmeticAdditionDataset
