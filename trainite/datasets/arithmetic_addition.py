@@ -17,6 +17,7 @@ class ArithmeticAdditionDataset(Dataset):
         seed: int = 42,
         reverse_digits: bool = False,
         pad_to_width: bool = False,
+        allow_duplicates: bool = False,
     ):
         if min_digits <= 0 or max_digits < min_digits:
             raise ValueError("Invalid operand digit range")
@@ -31,6 +32,7 @@ class ArithmeticAdditionDataset(Dataset):
         self.seed = seed
         self.reverse_digits = reverse_digits
         self.pad_to_width = pad_to_width
+        self.allow_duplicates = allow_duplicates
         self.samples = self._generate_samples(size, seed)
 
     def _generate_samples(self, count: int, seed: int) -> list[dict[str, object]]:
@@ -38,8 +40,10 @@ class ArithmeticAdditionDataset(Dataset):
         samples: list[dict[str, object]] = []
         seen_sources: set[str] = set()
 
-        possible_values = 10**self.max_digits - 10 ** (self.min_digits - 1)
-        if count > possible_values**2:
+        digit_choices = list(range(self.min_digits, self.max_digits + 1))
+        digit_weights = [9 * 10 ** (d - 1) for d in digit_choices]
+        possible_values = sum(digit_weights)
+        if not self.allow_duplicates and count > possible_values**2:
             raise ValueError(
                 f"Cannot generate {count} unique problems with "
                 f"{self.min_digits}-{self.max_digits} digits; only "
@@ -50,13 +54,12 @@ class ArithmeticAdditionDataset(Dataset):
         attempts = 0
         while len(samples) < count:
             attempts += 1
-            if attempts > max_attempts:
+            if not self.allow_duplicates and attempts > max_attempts:
                 raise RuntimeError(
                     f"Gave up after {max_attempts} attempts with {len(samples)}/{count} unique problems."
                 )
 
-            digits_a = rng.randint(self.min_digits, self.max_digits)
-            digits_b = rng.randint(self.min_digits, self.max_digits)
+            digits_a, digits_b = rng.choices(digit_choices, weights=digit_weights, k=2)
 
             a = rng.randint(10 ** (digits_a - 1), 10**digits_a - 1)
             b = rng.randint(10 ** (digits_b - 1), 10**digits_b - 1)
@@ -79,10 +82,11 @@ class ArithmeticAdditionDataset(Dataset):
                 target = original_target
                 digit_order = "msd_first"
 
-            if source in seen_sources:
-                continue
+            if not self.allow_duplicates:
+                if source in seen_sources:
+                    continue
+                seen_sources.add(source)
 
-            seen_sources.add(source)
             samples.append(
                 {
                     "source": source,
@@ -120,7 +124,7 @@ class DatapointModel(BaseModel):
     original_source: str | None = None
     original_target: str | None = None
     operand_lengths: tuple[int, int] | None = None
-    digit_order: str = "lsd_first"
+    digit_order: str = "msd_first"
 
 
 class PromptCompletionTransform:
@@ -135,11 +139,19 @@ class PromptCompletionTransform:
     def __init__(self, tokenizer: Any, ignore_index: int = -100) -> None:
         self.tokenizer = tokenizer
         self.ignore_index = ignore_index
+        for attr in ("bos_token_id", "sep_token_id", "eos_token_id"):
+            self._require_token_id(attr)
+
+    def _require_token_id(self, attr: str) -> int:
+        token_id = getattr(self.tokenizer, attr, None)
+        if token_id is None:
+            raise ValueError(f"Tokenizer must define a non-None {attr}")
+        return token_id
 
     def build_prompt(self, sample: dict[str, Any]) -> list[int]:
         """Token ids for the generation prompt: [BOS] + source + [SEP]."""
-        bos = self.tokenizer.bos_token_id
-        sep = self.tokenizer.sep_token_id
+        bos = self._require_token_id("bos_token_id")
+        sep = self._require_token_id("sep_token_id")
         source_tokens = self.tokenizer(sample["source"], add_special_tokens=False)["input_ids"]
         return [bos] + source_tokens + [sep]
 
@@ -147,7 +159,7 @@ class PromptCompletionTransform:
         source = sample["source"]
         target = sample["target"]
 
-        eos = self.tokenizer.eos_token_id
+        eos = self._require_token_id("eos_token_id")
         prompt_ids = self.build_prompt(sample)
         target_tokens = self.tokenizer(target, add_special_tokens=False)["input_ids"]
 
@@ -162,11 +174,10 @@ class PromptCompletionTransform:
         labels[: len(prompt_ids) - 1] = self.ignore_index
         attention_mask = torch.ones(len(input_ids), dtype=torch.long)
 
-        operand_lengths = sample.get("operand_lengths")
-        if operand_lengths is not None:
-            operand_lengths = tuple(operand_lengths)
-            if len(operand_lengths) != 2:
-                operand_lengths = None
+        raw_lengths = sample["operand_lengths"]
+        if len(raw_lengths) != 2:
+            raise ValueError(f"Expected operand_lengths of length 2, got {raw_lengths!r}")
+        operand_lengths: tuple[int, int] = (int(raw_lengths[0]), int(raw_lengths[1]))
 
         return DatapointModel(
             source=source,
@@ -175,8 +186,8 @@ class PromptCompletionTransform:
             train_label_ids=labels,
             attention_mask=attention_mask,
             eval_input_ids=torch.tensor(prompt_ids, dtype=torch.long),
-            original_source=sample.get("original_source"),
-            original_target=sample.get("original_target"),
+            original_source=sample["original_source"],
+            original_target=sample["original_target"],
             operand_lengths=operand_lengths,
-            digit_order=sample.get("digit_order", "lsd_first"),
+            digit_order=sample["digit_order"],
         )

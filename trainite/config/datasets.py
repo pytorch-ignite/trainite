@@ -257,6 +257,7 @@ class ArithmeticAdditionDatasetConfig(DatasetConfig):
     seed: int = 42
     reverse_digits: bool = False
     pad_to_width: bool = False
+    allow_duplicates: bool = False
 
     @model_validator(mode="after")
     def validate_digit_range(self) -> Self:

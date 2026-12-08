@@ -2,6 +2,7 @@ import pytest
 import torch
 from trainite.datasets.arithmetic_addition import (
     ArithmeticAdditionDataset,
+    DatapointModel,
     PromptCompletionTransform,
 )
 from trainite.preprocessors.char_tokenizer import CharTokenizer
@@ -93,6 +94,25 @@ def test_impossible_request_raises_instead_of_hanging():
         ArithmeticAdditionDataset(size=10_000, min_digits=2, max_digits=2)
 
 
+def test_allow_duplicates_permits_exceeding_unique_space():
+    # 1-digit operands (1..9) have only 9 * 9 = 81 unique pairs.
+    dataset = ArithmeticAdditionDataset(size=200, min_digits=1, max_digits=1, allow_duplicates=True)
+
+    assert len(dataset) == 200
+    assert len({item["source"] for item in dataset}) < 200
+
+
+def test_digit_sampling_weights_favor_longer_digits():
+    dataset = ArithmeticAdditionDataset(size=1000, min_digits=1, max_digits=3, seed=42)
+    counts = {1: 0, 2: 0, 3: 0}
+    for item in dataset:
+        digits_a, digits_b = item["operand_lengths"]
+        counts[digits_a] += 1
+        counts[digits_b] += 1
+
+    assert counts[3] > counts[2] > counts[1]
+
+
 def test_invalid_arguments_raise():
     with pytest.raises(ValueError, match="Invalid operand digit range"):
         ArithmeticAdditionDataset(size=10, min_digits=5, max_digits=3)
@@ -119,6 +139,52 @@ def test_prompt_completion_transform():
     assert item.original_source == raw["original_source"]
     assert item.operand_lengths == raw["operand_lengths"]
     assert item.digit_order == "lsd_first"
+
+
+def test_datapoint_model_default_digit_order():
+    t = torch.tensor([0], dtype=torch.long)
+    dp = DatapointModel(
+        source="12+34",
+        target="46",
+        train_input_ids=t,
+        train_label_ids=t,
+        attention_mask=t,
+        eval_input_ids=t,
+    )
+    assert dp.digit_order == "msd_first"
+
+
+@pytest.mark.parametrize("missing_key", ["original_source", "original_target", "operand_lengths", "digit_order"])
+def test_transform_raises_on_missing_sample_keys(missing_key):
+    transform = PromptCompletionTransform(tokenizer=CharTokenizer(), ignore_index=-100)
+    raw = dict(ArithmeticAdditionDataset(size=1)[0])
+    del raw[missing_key]
+
+    with pytest.raises(KeyError, match=missing_key):
+        transform(raw)
+
+
+def test_transform_raises_on_invalid_operand_lengths():
+    transform = PromptCompletionTransform(tokenizer=CharTokenizer(), ignore_index=-100)
+    raw = dict(ArithmeticAdditionDataset(size=1)[0])
+    raw["operand_lengths"] = (2,)
+
+    with pytest.raises(ValueError, match="operand_lengths"):
+        transform(raw)
+
+
+@pytest.mark.parametrize("missing_attr", ["bos_token_id", "sep_token_id", "eos_token_id"])
+def test_transform_raises_when_special_token_id_is_none(missing_attr):
+    class _BrokenTokenizer:
+        bos_token_id: int | None = 1
+        sep_token_id: int | None = 2
+        eos_token_id: int | None = 3
+
+    tok = _BrokenTokenizer()
+    setattr(tok, missing_attr, None)
+
+    with pytest.raises(ValueError, match=missing_attr):
+        PromptCompletionTransform(tokenizer=tok)
 
 
 def _raw_dataset(loader):

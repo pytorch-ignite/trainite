@@ -53,6 +53,9 @@ Zero-pad every operand to `max_digits` and pad the answer to `max_digits + 1` fo
 
 `reverse_digits` and `pad_to_width` are separate formats; pick one.
 
+### `allow_duplicates`
+Defaults to `false` (all generated problems in the pool are unique). Set to `true` to sample with replacement without rejecting duplicate problems.
+
 ## Minimal config example
 
 ```yaml
@@ -65,6 +68,7 @@ data:
     seed: 42
     reverse_digits: false
     pad_to_width: false
+    allow_duplicates: false
   transform:
     _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
     ignore_index: -100
