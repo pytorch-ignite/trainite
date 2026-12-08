@@ -1,4 +1,3 @@
-import importlib
 import inspect
 import itertools
 import logging
@@ -33,33 +32,12 @@ from trainite.config.base import (
     DataConfigBase,
     DataWithAutoSplit,
     ProjectConfig,
+    dump_config,
+    get_target,
 )
 from trainite.datasets.transformed import TransformedDataset
 
 T = TypeVar("T", bound=BaseModel)
-
-
-def get_target(target_path: str) -> Any:
-    """Resolve a dotted import path to a Python class or function.
-
-    Trainite uses a ``_target_`` key in config files (e.g.
-    ``_target_: trainite.models.transformer.TransformerModel``) to specify which
-    class or function should be instantiated at runtime without hard-coding the
-    import.  This function performs that resolution by splitting the path on the
-    last dot, importing the module, and returning the named attribute.
-    """
-    if not target_path:
-        raise ValueError("The '_target_' key must not be empty.")
-
-    try:
-        # Split 'module.submodule.ClassName' into 'module.submodule' and 'ClassName'
-        module_path, symbol_name = target_path.rsplit(".", 1)
-        module = importlib.import_module(module_path)
-        target_symbol = getattr(module, symbol_name)
-    except (ValueError, ImportError, AttributeError) as e:
-        raise ImportError(f"Could not locate target '{target_path}': {e}") from e
-
-    return target_symbol
 
 
 def _inject_if_accepted(target_symbol: Any, *, allow_var_kwargs: bool = True, **candidates: Any) -> dict[str, Any]:
@@ -124,15 +102,6 @@ def load_yaml(path: str | Path) -> dict:
     if not isinstance(data, dict):
         raise ValueError("Config file must contain a mapping")
     return data
-
-
-def dump_yaml(data: dict[str, object], path: str | Path) -> None:
-    Path(path).write_text(yaml.safe_dump(data, sort_keys=False))
-
-
-def dump_config(config: BaseModel, path: str | Path) -> None:
-    data = config.model_dump(by_alias=True, polymorphic_serialization=True)
-    dump_yaml(data, path)
 
 
 def load_config(path: str | Path, config_cls: type[T]) -> T:
