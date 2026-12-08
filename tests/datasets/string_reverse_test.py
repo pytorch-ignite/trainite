@@ -172,7 +172,7 @@ def test_data_config_defaults():
     """Verify StringReverseDataConfig default values."""
 
     config = StringReverseDataConfig()
-    assert config.test_ratio == 0.1
+    assert config.test is None
     assert config.val_ratio == 0.1
     assert config.dataset is not None
     assert config.dataset.per_seq_size == 256

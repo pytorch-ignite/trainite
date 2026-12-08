@@ -48,8 +48,6 @@ class StringReverseDataConfig(DataWithAutoSplit):
         default_factory=StringReverseDatasetConfig
     )
     transform: PromptCompletionTransformConfig | None = Field(default_factory=PromptCompletionTransformConfig)
-    test_ratio: float = 0.1
-    val_ratio: float = 0.1
     dataloader: DataLoaderConfig = Field(
         default_factory=lambda: DataLoaderConfig(
             batch_size=32,
@@ -96,8 +94,6 @@ class CountingDataConfig(DataWithAutoSplit):
         default_factory=CountingDatasetConfig
     )
     transform: CountingTransformConfig | None = Field(default_factory=CountingTransformConfig)
-    test_ratio: float = 0.1
-    val_ratio: float = 0.1
     dataloader: DataLoaderConfig = Field(
         default_factory=lambda: DataLoaderConfig(
             batch_size=32,
@@ -126,8 +122,6 @@ class HuggingFaceDatasetConfig(DatasetConfig):
 class HuggingFaceDataConfig(DataWithAutoSplit):
     dataset: HuggingFaceDatasetConfig = Field(default_factory=HuggingFaceDatasetConfig)  # type: ignore[assignment]
     transform: HuggingFaceTransformConfig = Field(default_factory=HuggingFaceTransformConfig)
-    test_ratio: float = 0.1
-    val_ratio: float = 0.1
     dataloader: DataLoaderConfig = Field(
         default_factory=lambda: DataLoaderConfig(
             batch_size=32,
@@ -249,6 +243,4 @@ class PythonEduDatasetConfig(HuggingFaceDatasetConfig):
 class PythonEduDataConfig(DataWithAutoSplit):
     dataset: PythonEduDatasetConfig = Field(default_factory=PythonEduDatasetConfig)
     transform: PythonEduTransformConfig = Field(default_factory=PythonEduTransformConfig)
-    test_ratio: float = 0.1
-    val_ratio: float = 0.1
     dataloader: DataLoaderConfig = Field(default_factory=lambda: DataLoaderConfig(batch_size=32, shuffle=True))

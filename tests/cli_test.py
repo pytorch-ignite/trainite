@@ -313,7 +313,6 @@ def test_generated_project_is_runnable() -> None:
 
         config["data"]["dataset"]["per_seq_size"] = 16
         config["data"]["dataloader"]["batch_size"] = 8
-        config["data"]["test_ratio"] = 0.1
         config["data"]["val_ratio"] = 0.1
 
         with open(config_path, "w") as f:
