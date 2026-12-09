@@ -34,6 +34,9 @@ The dataset itself only generates one flat, deterministic pool of unique problem
 * **test** is a separate pool by default, configured with longer operands (5 digits) and a different seed. This is the out-of-distribution (OOD) evaluation used by the example.
 * Set `test: null` to skip test evaluation, or customize `test` (e.g. with the same digit range and a different seed) for an in-distribution test split.
 
+> [!WARNING]
+> Keep formatting parameters (such as `reverse_digits` and `pad_to_width`) consistent between `data.dataset` and `data.test.dataset`. If you change them for train/val, update the standalone `test` split to match so the model is evaluated in the same format it was trained on.
+
 ## Config knobs
 
 ### `size`

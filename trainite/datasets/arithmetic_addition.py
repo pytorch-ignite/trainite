@@ -41,6 +41,7 @@ class ArithmeticAdditionDataset(Dataset):
         seen_sources: set[str] = set()
 
         digit_choices = list(range(self.min_digits, self.max_digits + 1))
+        # Exact count of integers for each digit length (10**(d-1)..10**d - 1).
         digit_weights = [9 * 10 ** (d - 1) for d in digit_choices]
         possible_values = sum(digit_weights)
         if not self.allow_duplicates and count > possible_values**2:
@@ -139,34 +140,33 @@ class PromptCompletionTransform:
     def __init__(self, tokenizer: Any, ignore_index: int = -100) -> None:
         self.tokenizer = tokenizer
         self.ignore_index = ignore_index
-        for attr in ("bos_token_id", "sep_token_id", "eos_token_id"):
-            self._require_token_id(attr)
+        self._bos_token_id = self._validate_token_id(tokenizer, "bos_token_id")
+        self._sep_token_id = self._validate_token_id(tokenizer, "sep_token_id")
+        self._eos_token_id = self._validate_token_id(tokenizer, "eos_token_id")
 
-    def _require_token_id(self, attr: str) -> int:
-        token_id = getattr(self.tokenizer, attr, None)
+    @staticmethod
+    def _validate_token_id(tokenizer: Any, attr: str) -> int:
+        token_id = getattr(tokenizer, attr, None)
         if token_id is None:
             raise ValueError(f"Tokenizer must define a non-None {attr}")
         return token_id
 
     def build_prompt(self, sample: dict[str, Any]) -> list[int]:
         """Token ids for the generation prompt: [BOS] + source + [SEP]."""
-        bos = self._require_token_id("bos_token_id")
-        sep = self._require_token_id("sep_token_id")
         source_tokens = self.tokenizer(sample["source"], add_special_tokens=False)["input_ids"]
-        return [bos] + source_tokens + [sep]
+        return [self._bos_token_id] + source_tokens + [self._sep_token_id]
 
     def __call__(self, sample: dict[str, Any]) -> DatapointModel:
         source = sample["source"]
         target = sample["target"]
 
-        eos = self._require_token_id("eos_token_id")
         prompt_ids = self.build_prompt(sample)
         target_tokens = self.tokenizer(target, add_special_tokens=False)["input_ids"]
 
         # Full sequence: prompt + target tokens + EOS.  input_ids is the sequence
         # shifted right by one and labels are shifted left by one, so position t
         # predicts token t+1.
-        combined_input_ids = prompt_ids + target_tokens + [eos]
+        combined_input_ids = prompt_ids + target_tokens + [self._eos_token_id]
         input_ids = torch.tensor(combined_input_ids[:-1], dtype=torch.long)
         labels = torch.tensor(combined_input_ids[1:], dtype=torch.long)
 
