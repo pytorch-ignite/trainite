@@ -4,23 +4,16 @@ This dataset generates synthetic character-level addition problems, following th
 
 ## What each sample looks like
 
-Each dataset item is a dictionary of raw strings plus metadata:
+Each dataset item is a dictionary of raw strings:
 
 ```python
 {
     "source": "123+45",
     "target": "168",
-    "original_source": "123+45",
-    "original_target": "168",
-    "operand_lengths": (3, 2),
-    "digit_order": "msd_first",
 }
 ```
 
 * `source` / `target` are the strings that get tokenized. With `reverse_digits=True` they are written least-significant digit first; with `pad_to_width=True` every operand is zero-padded to `max_digits`.
-* `original_source` / `original_target` keep the conventional most-significant-digit-first strings for readable logs and reports.
-* `operand_lengths` is `(digits_a, digits_b)`, useful for per-length exact-match reporting.
-* `digit_order` is `"msd_first"` or `"lsd_first"`.
 
 ## Tokenizer
 

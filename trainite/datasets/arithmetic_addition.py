@@ -35,9 +35,9 @@ class ArithmeticAdditionDataset(Dataset):
         self.allow_duplicates = allow_duplicates
         self.samples = self._generate_samples(size, seed)
 
-    def _generate_samples(self, count: int, seed: int) -> list[dict[str, object]]:
+    def _generate_samples(self, count: int, seed: int) -> list[dict[str, str]]:
         rng = random.Random(seed)
-        samples: list[dict[str, object]] = []
+        samples: list[dict[str, str]] = []
         seen_sources: set[str] = set()
 
         digit_choices = list(range(self.min_digits, self.max_digits + 1))
@@ -65,23 +65,19 @@ class ArithmeticAdditionDataset(Dataset):
             a = rng.randint(10 ** (digits_a - 1), 10**digits_a - 1)
             b = rng.randint(10 ** (digits_b - 1), 10**digits_b - 1)
 
-            original_source = f"{a}+{b}"
-            original_target = str(a + b)
+            raw_target = str(a + b)
             if self.pad_to_width:
                 # Zero-pad experiment: every operand gets the same number of
                 # columns, and the answer gets one extra column for the carry.
                 width = self.max_digits
                 source = f"{str(a).zfill(width)}+{str(b).zfill(width)}"
-                target = original_target.zfill(width + 1)
-                digit_order = "msd_first"
+                target = raw_target.zfill(width + 1)
             elif self.reverse_digits:
                 source = f"{str(a)[::-1]}+{str(b)[::-1]}"
-                target = original_target[::-1]
-                digit_order = "lsd_first"
+                target = raw_target[::-1]
             else:
-                source = original_source
-                target = original_target
-                digit_order = "msd_first"
+                source = f"{a}+{b}"
+                target = raw_target
 
             if not self.allow_duplicates:
                 if source in seen_sources:
@@ -92,10 +88,6 @@ class ArithmeticAdditionDataset(Dataset):
                 {
                     "source": source,
                     "target": target,
-                    "original_source": original_source,
-                    "original_target": original_target,
-                    "operand_lengths": (digits_a, digits_b),
-                    "digit_order": digit_order,
                 }
             )
 
@@ -104,7 +96,7 @@ class ArithmeticAdditionDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, index: int) -> dict[str, object]:
+    def __getitem__(self, index: int) -> dict[str, str]:
         return self.samples[index]
 
 
@@ -119,13 +111,6 @@ class DatapointModel(BaseModel):
     train_label_ids: torch.Tensor
     attention_mask: torch.Tensor
     eval_input_ids: torch.Tensor
-
-    # Optional metadata used by evaluation and readable logging.  They are not
-    # needed by the model or the training loop.
-    original_source: str | None = None
-    original_target: str | None = None
-    operand_lengths: tuple[int, int] | None = None
-    digit_order: str = "msd_first"
 
 
 class PromptCompletionTransform:
@@ -151,12 +136,12 @@ class PromptCompletionTransform:
             raise ValueError(f"Tokenizer must define a non-None {attr}")
         return token_id
 
-    def build_prompt(self, sample: dict[str, Any]) -> list[int]:
+    def build_prompt(self, sample: dict[str, str]) -> list[int]:
         """Token ids for the generation prompt: [BOS] + source + [SEP]."""
         source_tokens = self.tokenizer(sample["source"], add_special_tokens=False)["input_ids"]
         return [self._bos_token_id] + source_tokens + [self._sep_token_id]
 
-    def __call__(self, sample: dict[str, Any]) -> DatapointModel:
+    def __call__(self, sample: dict[str, str]) -> DatapointModel:
         source = sample["source"]
         target = sample["target"]
 
@@ -174,11 +159,6 @@ class PromptCompletionTransform:
         labels[: len(prompt_ids) - 1] = self.ignore_index
         attention_mask = torch.ones(len(input_ids), dtype=torch.long)
 
-        raw_lengths = sample["operand_lengths"]
-        if len(raw_lengths) != 2:
-            raise ValueError(f"Expected operand_lengths of length 2, got {raw_lengths!r}")
-        operand_lengths: tuple[int, int] = (int(raw_lengths[0]), int(raw_lengths[1]))
-
         return DatapointModel(
             source=source,
             target=target,
@@ -186,8 +166,4 @@ class PromptCompletionTransform:
             train_label_ids=labels,
             attention_mask=attention_mask,
             eval_input_ids=torch.tensor(prompt_ids, dtype=torch.long),
-            original_source=sample["original_source"],
-            original_target=sample["original_target"],
-            operand_lengths=operand_lengths,
-            digit_order=sample["digit_order"],
         )
