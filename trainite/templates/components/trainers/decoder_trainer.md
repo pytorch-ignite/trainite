@@ -164,6 +164,12 @@ trainer:
   precision: bf16  # float32, fp16, or bf16
   log_every_steps: 20
   grad_clip_norm: 1.0
+  inference_every_epochs: null
+  inference_num_samples: 5
+  max_inference_new_tokens: 16
+  inference_temperature: null
+  collate_fn:
+    _target_: trainer.CausalLMCollateFn
 ```
 
 ## Good starting rule

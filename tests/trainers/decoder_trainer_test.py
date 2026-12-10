@@ -29,7 +29,7 @@ from trainite.config.base import (
     TransformConfig,
 )
 from trainite.trainers.decoder_trainer import CausalLMCollateFn, CausalLMCrossEntropyLoss, Trainer, _flatten
-from trainite.config.base import ProjectConfig
+from trainite.config.base import ProjectConfig, TrainerConfig
 from trainite.config.trainers import CausalLMCollateFnConfig, DecoderTrainerConfig
 from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
 from trainite.config.loss import CausalLMLoss, Gemma4MoELoss
@@ -638,6 +638,46 @@ def test_decoder_trainer_dataloader_class_collate_fn(project_config):
 def test_invalid_inference_params_rejected(kwargs):
     with pytest.raises(ValidationError):
         DecoderTrainerConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "trainer_kwargs,match",
+    [
+        ({}, "Missing required decoder trainer config"),
+        (
+            {
+                "inference_every_epochs": None,
+                "inference_num_samples": 5,
+                "max_inference_new_tokens": 16,
+                "inference_temperature": None,
+                "inference_every_epoch": 1,
+            },
+            "Unknown trainer config field",
+        ),
+        (
+            {
+                "inference_every_epochs": 0,
+                "inference_num_samples": 5,
+                "max_inference_new_tokens": 16,
+                "inference_temperature": None,
+            },
+            "must be a positive integer",
+        ),
+        (
+            {
+                "inference_every_epochs": None,
+                "inference_num_samples": 5,
+                "max_inference_new_tokens": 16,
+                "inference_temperature": 0,
+            },
+            "must be greater than 0",
+        ),
+    ],
+)
+def test_trainer_rejects_missing_typo_or_invalid_inference_config(project_config, trainer_kwargs, match):
+    project_config.trainer = TrainerConfig(**trainer_kwargs)
+    with pytest.raises(ValueError, match=match):
+        create_trainer_from_config(project_config)
 
 
 def test_setup_inference_and_log_success(project_config, temp_run_dir):

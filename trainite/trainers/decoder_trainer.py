@@ -119,11 +119,13 @@ class Trainer:
         )
         self.optimizer = instantiate(config.optimizer, params=self.model.parameters())
         self.epochs: int = self.trainer_config.epochs
-        self.grad_clip_norm: float | None = getattr(self.trainer_config, "grad_clip_norm", None)
-        self.inference_every_epochs = getattr(self.trainer_config, "inference_every_epochs", None)
-        self.inference_num_samples = getattr(self.trainer_config, "inference_num_samples", 5)
-        self.max_inference_new_tokens = getattr(self.trainer_config, "max_inference_new_tokens", 16)
-        self.inference_temperature = getattr(self.trainer_config, "inference_temperature", None)
+        self.grad_clip_norm: float | None = self.trainer_config.grad_clip_norm
+        (
+            self.inference_every_epochs,
+            self.inference_num_samples,
+            self.max_inference_new_tokens,
+            self.inference_temperature,
+        ) = self._read_inference_config()
 
         # Prepare components for distributed execution and mixed precision
         (
@@ -428,6 +430,36 @@ class Trainer:
             metrics[f"{prefix}_token_accuracy"] = token_acc
 
         return metrics
+
+    def _read_inference_config(self) -> tuple[int | None, int, int, float | None]:
+        """Validate and extract required decoder-specific inference fields from trainer config."""
+        cfg = self.trainer_config
+        fields = (
+            "inference_every_epochs",
+            "inference_num_samples",
+            "max_inference_new_tokens",
+            "inference_temperature",
+        )
+        if unknown := sorted(set(cfg.model_extra or {}) - set(fields)):
+            raise ValueError(f"Unknown trainer config field(s): {', '.join(unknown)}")
+        if missing := [name for name in fields if not hasattr(cfg, name)]:
+            raise ValueError(f"Missing required decoder trainer config field(s): {', '.join(missing)}")
+
+        every_epochs, num_samples, max_new_tokens, temperature = (getattr(cfg, name) for name in fields)
+        for name, val in (
+            ("inference_every_epochs", every_epochs),
+            ("inference_num_samples", num_samples),
+            ("max_inference_new_tokens", max_new_tokens),
+        ):
+            if (val is None and name != "inference_every_epochs") or (
+                val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0)
+            ):
+                raise ValueError(f"'{name}' must be a positive integer, got {val!r}.")
+        if temperature is not None and (
+            isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature <= 0
+        ):
+            raise ValueError(f"'inference_temperature' must be greater than 0, got {temperature!r}.")
+        return every_epochs, num_samples, max_new_tokens, temperature
 
     def attach_inference_logger(self) -> None:
         """Register the qualitative inference handler to run every N epochs.

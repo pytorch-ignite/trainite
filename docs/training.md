@@ -52,6 +52,10 @@ data:
 trainer:
   epochs: 3
   log_every_steps: 50
+  inference_every_epochs: null
+  inference_num_samples: 5
+  max_inference_new_tokens: 16
+  inference_temperature: null
   collate_fn:
     _target_: trainer.CausalLMCollateFn
 
