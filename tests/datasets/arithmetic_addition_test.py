@@ -7,15 +7,36 @@ from trainite.datasets.arithmetic_addition import (
 from trainite.preprocessors.char_tokenizer import CharTokenizer
 
 
+def _make_dataset(
+    *,
+    size: int = 100,
+    min_digits: int = 2,
+    max_digits: int = 4,
+    reverse_digits: bool = False,
+    pad_to_width: bool = False,
+    allow_duplicates: bool = False,
+    seed: int = 42,
+) -> ArithmeticAdditionDataset:
+    return ArithmeticAdditionDataset(
+        size=size,
+        min_digits=min_digits,
+        max_digits=max_digits,
+        reverse_digits=reverse_digits,
+        pad_to_width=pad_to_width,
+        allow_duplicates=allow_duplicates,
+        seed=seed,
+    )
+
+
 def test_pool_size_and_uniqueness():
-    dataset = ArithmeticAdditionDataset(size=500)
+    dataset = _make_dataset(size=500)
 
     assert len(dataset) == 500
     assert len({item["source"] for item in dataset}) == 500
 
 
 def test_sample_format():
-    dataset = ArithmeticAdditionDataset(size=100)
+    dataset = _make_dataset(size=100)
     item = dataset[0]
 
     assert set(item) == {"source", "target"}
@@ -24,8 +45,8 @@ def test_sample_format():
 
 
 def test_reverse_digits_format():
-    msd = ArithmeticAdditionDataset(size=100, seed=42, reverse_digits=False)
-    lsd = ArithmeticAdditionDataset(size=100, seed=42, reverse_digits=True)
+    msd = _make_dataset(size=100, seed=42, reverse_digits=False)
+    lsd = _make_dataset(size=100, seed=42, reverse_digits=True)
     msd_item = msd[0]
     lsd_item = lsd[0]
 
@@ -37,7 +58,7 @@ def test_reverse_digits_format():
 
 
 def test_pad_to_width_format():
-    dataset = ArithmeticAdditionDataset(size=100, min_digits=2, max_digits=4, pad_to_width=True)
+    dataset = _make_dataset(size=100, min_digits=2, max_digits=4, pad_to_width=True)
     item = dataset[0]
 
     a, b = item["source"].split("+")
@@ -48,11 +69,11 @@ def test_pad_to_width_format():
 
 def test_pad_to_width_and_reverse_digits_are_exclusive():
     with pytest.raises(ValueError, match="separate formats"):
-        ArithmeticAdditionDataset(size=10, reverse_digits=True, pad_to_width=True)
+        _make_dataset(size=10, reverse_digits=True, pad_to_width=True)
 
 
 def test_digit_range_respected():
-    dataset = ArithmeticAdditionDataset(size=200, min_digits=3, max_digits=5)
+    dataset = _make_dataset(size=200, min_digits=3, max_digits=5)
 
     for item in dataset:
         a, b = item["source"].split("+")
@@ -61,15 +82,15 @@ def test_digit_range_respected():
 
 
 def test_same_seed_is_reproducible():
-    a = ArithmeticAdditionDataset(size=200, seed=7)
-    b = ArithmeticAdditionDataset(size=200, seed=7)
+    a = _make_dataset(size=200, seed=7)
+    b = _make_dataset(size=200, seed=7)
 
     assert [item["source"] for item in a] == [item["source"] for item in b]
 
 
 def test_different_seed_gives_different_pool():
-    a = ArithmeticAdditionDataset(size=200, seed=1)
-    b = ArithmeticAdditionDataset(size=200, seed=2)
+    a = _make_dataset(size=200, seed=1)
+    b = _make_dataset(size=200, seed=2)
 
     assert [item["source"] for item in a] != [item["source"] for item in b]
 
@@ -77,19 +98,19 @@ def test_different_seed_gives_different_pool():
 def test_impossible_request_raises_instead_of_hanging():
     # 2-digit operands give only 90 * 90 = 8100 unique problems.
     with pytest.raises(ValueError, match="only 8100 pairs exist"):
-        ArithmeticAdditionDataset(size=10_000, min_digits=2, max_digits=2)
+        _make_dataset(size=10_000, min_digits=2, max_digits=2)
 
 
 def test_allow_duplicates_permits_exceeding_unique_space():
     # 1-digit operands (1..9) have only 9 * 9 = 81 unique pairs.
-    dataset = ArithmeticAdditionDataset(size=200, min_digits=1, max_digits=1, allow_duplicates=True)
+    dataset = _make_dataset(size=200, min_digits=1, max_digits=1, allow_duplicates=True)
 
     assert len(dataset) == 200
     assert len({item["source"] for item in dataset}) < 200
 
 
 def test_digit_sampling_weights_favor_longer_digits():
-    dataset = ArithmeticAdditionDataset(size=1000, min_digits=1, max_digits=3, seed=42)
+    dataset = _make_dataset(size=1000, min_digits=1, max_digits=3, seed=42)
     counts = {1: 0, 2: 0, 3: 0}
     for item in dataset:
         a, b = item["source"].split("+")
@@ -101,16 +122,35 @@ def test_digit_sampling_weights_favor_longer_digits():
 
 def test_invalid_arguments_raise():
     with pytest.raises(ValueError, match="Invalid operand digit range"):
-        ArithmeticAdditionDataset(size=10, min_digits=5, max_digits=3)
+        _make_dataset(size=10, min_digits=5, max_digits=3)
     with pytest.raises(ValueError, match="size must be positive"):
-        ArithmeticAdditionDataset(size=0)
+        _make_dataset(size=0)
+
+
+@pytest.mark.parametrize(
+    "missing_arg",
+    ["size", "min_digits", "max_digits", "reverse_digits", "pad_to_width", "allow_duplicates"],
+)
+def test_missing_required_arg_raises_type_error(missing_arg):
+    kwargs = {
+        "size": 10,
+        "min_digits": 2,
+        "max_digits": 4,
+        "reverse_digits": False,
+        "pad_to_width": False,
+        "allow_duplicates": False,
+    }
+    del kwargs[missing_arg]
+
+    with pytest.raises(TypeError, match=missing_arg):
+        ArithmeticAdditionDataset(**kwargs)  # type: ignore[call-arg]
 
 
 def test_prompt_completion_transform():
     tokenizer = CharTokenizer()
     transform = PromptCompletionTransform(tokenizer=tokenizer, ignore_index=-100)
 
-    dataset = ArithmeticAdditionDataset(size=1, reverse_digits=True)
+    dataset = _make_dataset(size=1, reverse_digits=True)
     raw = dataset[0]
     item = transform(raw)
 

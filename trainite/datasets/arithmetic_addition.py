@@ -11,14 +11,14 @@ from torch.utils.data import Dataset
 class ArithmeticAdditionDataset(Dataset):
     def __init__(
         self,
-        size: int = 10000,
-        min_digits: int = 2,
-        max_digits: int = 4,
+        size: int,
+        min_digits: int,
+        max_digits: int,
+        reverse_digits: bool,
+        pad_to_width: bool,
+        allow_duplicates: bool,
         seed: int = 42,
-        reverse_digits: bool = False,
-        pad_to_width: bool = False,
-        allow_duplicates: bool = False,
-    ):
+    ) -> None:
         if min_digits <= 0 or max_digits < min_digits:
             raise ValueError("Invalid operand digit range")
         if pad_to_width and reverse_digits:
