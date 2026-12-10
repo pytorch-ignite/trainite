@@ -15,6 +15,7 @@ import torch.nn as nn
 from accelerate.state import AcceleratorState
 from pydantic import ValidationError
 from trainite.config.base import (
+    CollateFnConfig,
     DataConfigBase,
     DataLoaderConfig,
     DataWithAutoSplit,
@@ -113,6 +114,13 @@ class EmptyDataset(torch.utils.data.Dataset):
 class DummyClassCollateFn:
     def __init__(self, tokenizer=None):
         self.tokenizer = tokenizer
+
+
+class KwargsCollateFn:
+    def __init__(self, tokenizer=None, ignore_index=-100, **kwargs):
+        self.tokenizer = tokenizer
+        self.ignore_index = ignore_index
+        self.kwargs = kwargs
 
     def __call__(self, batch):
         return batch
@@ -601,6 +609,15 @@ def test_decoder_trainer_dataloader_class_collate_fn(project_config):
     assert isinstance(trainer.train_loader.collate_fn, DummyClassCollateFn)
     assert isinstance(trainer.train_loader.collate_fn.tokenizer, DummyTokenizer)
 
+    project_config.trainer.collate_fn = CollateFnConfig.model_validate(
+        {"_target_": target_path(KwargsCollateFn), "max_seq_len": 128, "ignore_index": -1, "custom_opt": "ok"}
+    )
+    trainer_with_extras = create_trainer_from_config(project_config)
+    collate_fn = trainer_with_extras.train_loader.collate_fn
+    assert isinstance(collate_fn, KwargsCollateFn)
+    assert collate_fn.ignore_index == -1
+    assert collate_fn.kwargs == {"max_seq_len": 128, "custom_opt": "ok"}
+
 
 # Inference param validation now lives on TrainerConfig (Field(gt=0)), so bad
 # values (non-positive or non-int) are rejected at config construction.
@@ -974,7 +991,7 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
             epochs=1,
             log_every_steps=1,
             early_stopping_patience=None,
-            collate_fn=CausalLMCollateFnConfig(pack=True, pack_max_seq_len=24),
+            collate_fn=CausalLMCollateFnConfig(pack=True, max_seq_len=24),
         ),
         output=OutputConfig(root=str(tmp_path), run_name="pack_run"),
         device="cpu",
@@ -1004,7 +1021,7 @@ def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_conf
     project_config.data.train.transform = cc(PromptCompletionTransform)
     project_config.data.val.dataset = cc(StringReverseDataset, per_seq_size=4, min_seq_len=2, max_seq_len=3)
     project_config.data.val.transform = cc(PromptCompletionTransform)
-    project_config.trainer.collate_fn = CausalLMCollateFnConfig(pack=True, pack_max_seq_len=24)
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig(pack=True, max_seq_len=24)
 
     trainer = create_trainer_from_config(project_config)
     assert "position_ids" in next(iter(trainer.train_loader))

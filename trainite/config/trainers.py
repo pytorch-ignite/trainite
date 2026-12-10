@@ -9,7 +9,7 @@ class CausalLMCollateFnConfig(CollateFnConfig):
         alias="_target_",
     )
     pack: bool = False
-    pack_max_seq_len: int | None = Field(default=None, gt=0)
+    max_seq_len: int | None = Field(default=None, gt=0)
 
 
 class DecoderTrainerConfig(TrainerConfig):
@@ -17,4 +17,4 @@ class DecoderTrainerConfig(TrainerConfig):
     inference_num_samples: int = Field(default=5, gt=0)
     max_inference_new_tokens: int = Field(default=16, gt=0)
     inference_temperature: float | None = Field(default=None, gt=0)
-    collate_fn: CausalLMCollateFnConfig | None = Field(default_factory=CausalLMCollateFnConfig)
+    collate_fn: CollateFnConfig | None = Field(default_factory=CausalLMCollateFnConfig)

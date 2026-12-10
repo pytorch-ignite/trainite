@@ -19,7 +19,6 @@ preprocessor:
 
 model:
   _target_: models.rope_transformer.RoPETransformerModel
-  collate_fn_target: trainer.CausalLMCollateFn
   hidden_size: 64
   num_layers: 2
   num_heads: 2
@@ -53,6 +52,8 @@ data:
 trainer:
   epochs: 3
   log_every_steps: 50
+  collate_fn:
+    _target_: trainer.CausalLMCollateFn
 
 output:
   root: outputs
@@ -87,11 +88,11 @@ The `preprocessor`, `model`, `optimizer`, `loss`, and dataset/transform blocks a
 Common starter options are a character tokenizer (`preprocessors.char_tokenizer.CharTokenizer`)
 or GPT-2 tokenizer loader (`preprocessors.gpt2_tokenizer.load_gpt2_tokenizer`), depending on dataset choice.
 
-**`model`** — Model architecture and hyperparameters. The `_target_` points to the model class (such as `models.rope_transformer.RoPETransformerModel`); constructor arguments like `hidden_size`, `num_layers`, and `num_heads` are passed through. You can also specify `collate_fn_target` (e.g. `trainer.CausalLMCollateFn`) to configure the custom batch collation function used by the data loaders.
+**`model`** — Model architecture and hyperparameters. The `_target_` points to the model class (such as `models.rope_transformer.RoPETransformerModel`); constructor arguments like `hidden_size`, `num_layers`, and `num_heads` are passed through.
 
 **`optimizer`** — Defaults to `torch.optim.AdamW` with `lr=0.001` if not specified.
 
-**`loss`** — Defaults to `trainer.CausalLMCrossEntropyLoss` (or the primary model’s custom loss such as `GemmaMoECausalLMLoss`) with `ignore_index=-100` if not specified. Point `_target_` at a custom loss to override it; remaining keys are passed to its constructor. Custom losses receive unflattened model outputs and labels.
+**`loss`** — Required block (`trainite init` sets it to `trainer.CausalLMCrossEntropyLoss` or the primary model’s custom loss such as `GemmaMoECausalLMLoss` with `ignore_index=-100`). Point `_target_` at a custom loss to override it; remaining keys are passed to its constructor. Custom losses receive unflattened model outputs and labels.
 
 **`data`** — Datasets, transforms, and dataloaders. Trainite supports two ways to set up your data splits:
 
@@ -100,7 +101,7 @@ or GPT-2 tokenizer loader (`preprocessors.gpt2_tokenizer.load_gpt2_tokenizer`), 
 
 Note that `dataloader` blocks accept standard PyTorch `DataLoader` options (such as `batch_size`, `shuffle`, and `num_workers`) rather than using a `_target_`.
 
-**`trainer`** — Training loop parameters: `epochs`, `log_every_steps`, `early_stopping_patience` (set to `null` to disable), `inference_every_epochs`, `inference_num_samples`, `max_inference_new_tokens`, `inference_temperature` (set to `null` for greedy decoding), `grad_clip_norm`, and `collate_fn`. `collate_fn` defaults to `CausalLMCollateFn` and owns batch construction, including `pack` and `pack_max_seq_len`. Packing is training-only; validation, test, and training-set metric evaluation always stay unpacked.
+**`trainer`** — Training loop parameters: `epochs`, `log_every_steps`, `early_stopping_patience` (set to `null` to disable), `inference_every_epochs`, `inference_num_samples`, `max_inference_new_tokens`, `inference_temperature` (set to `null` for greedy decoding), `grad_clip_norm`, and `collate_fn`. `trainite init` sets `collate_fn._target_` to `trainer.CausalLMCollateFn`; when configuring `collate_fn` manually in `config.yaml`, `_target_` is required (set `collate_fn: null` only if dataset items already stack directly with PyTorch's default collator). `CausalLMCollateFn` supports `pack` and `max_seq_len`; packing is training-only, so validation, test, and training-set metric evaluation always stay unpacked.
 
 **`output`** — Where artifacts are saved. `root` specifies the parent directory and `run_name` identifies the experiment run. Artifacts are saved to `<root>/<run_name>/<timestamp>/`.
 
@@ -147,7 +148,7 @@ python main.py config.yaml
 What happens under the hood:
 
 1. The YAML is loaded. If a `sweep` section is present, Trainite generates all combinations of the specified parameter values; otherwise, it creates a single configuration. Each configuration is validated into a `ProjectConfig` instance.
-2. The preprocessor, model, and dataset/transform components are instantiated from their `_target_` entries. DataLoaders are constructed from the `dataloader` options and `collate_fn_target`. The optimizer is created with the model parameters.
+2. The preprocessor, model, and dataset/transform components are instantiated from their `_target_` entries. DataLoaders are constructed from the `dataloader` options and `trainer.collate_fn`. The optimizer is created with the model parameters.
 3. Logging, metrics, and the output directory are set up.
 4. `trainer.run()` starts the PyTorch-Ignite training loop — running epochs, evaluating on the validation set, saving checkpoints, and optionally running test evaluation at the end.
 

@@ -101,10 +101,10 @@ Number of random prompt samples to generate and log during the evaluation infere
 Maximum number of new tokens to generate per sample.
 
 ### `collate_fn`
-Batch construction config, defaulting to `CausalLMCollateFn`. Set `_target_` to a custom collate class/function, or `null` to use the DataLoader default. Nested options:
+Batch construction config (`trainite init` populates `_target_: trainer.CausalLMCollateFn`). When setting `collate_fn` in `config.yaml`, `_target_` is required (or set `collate_fn: null` to use the DataLoader default). Options passed to `CausalLMCollateFn`:
 
 - `pack`: when `true`, packs multiple training sequences into shared rows using First-Fit Decreasing bin-packing and emits `position_ids` (resetting at each sequence boundary) plus a `doc_mask` isolating attention per packed sequence. Validation, test, and training-set metric evaluation stay left-padded.
-- `pack_max_seq_len`: maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
+- `max_seq_len`: maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
 
 ## Distributed Training (Multi-GPU)
 

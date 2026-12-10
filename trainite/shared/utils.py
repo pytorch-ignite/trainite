@@ -218,17 +218,14 @@ def create_dataloader(
     if collate_config is not None:
         target_symbol = get_target(collate_config.target)
         if isinstance(target_symbol, type):
-            collate_extra = collate_config.model_dump(exclude={"target", "pack", "pack_max_seq_len"})
-            collate_kwargs = _inject_if_accepted(
+            params = collate_config.model_dump(exclude={"target"})
+            runtime_kwargs = _inject_if_accepted(
                 target_symbol,
                 allow_var_kwargs=False,
                 tokenizer=tokenizer,
-                pack=getattr(collate_config, "pack", False),
-                max_seq_len=getattr(collate_config, "pack_max_seq_len", None),
                 ignore_index=ignore_index,
-                **collate_extra,
             )
-            collate_fn = target_symbol(**collate_kwargs)
+            collate_fn = target_symbol(**_inject_if_accepted(target_symbol, **{**runtime_kwargs, **params}))
         else:
             collate_fn = target_symbol
     return DataLoader(dataset, shuffle=shuffle, collate_fn=collate_fn, **dl_kwargs)
@@ -329,14 +326,10 @@ def build_dataloaders(
     # shortcut: packed evaluation is unsupported (distributed gather drops packed rows); use local token
     # sums + sync_all_reduce if eval packing is ever needed.
     if isinstance(data_config, DataWithAutoSplit):
-        train_loader, val_loader = _loaders_from_ratios(
-            data_config, tokenizer, seed, collate_config, ignore_index
-        )
+        train_loader, val_loader = _loaders_from_ratios(data_config, tokenizer, seed, collate_config, ignore_index)
         train_dl = data_config.dataloader
     else:
-        train_loader, val_loader = _loaders_from_splits(
-            data_config, tokenizer, collate_config, ignore_index
-        )
+        train_loader, val_loader = _loaders_from_splits(data_config, tokenizer, collate_config, ignore_index)
         train_dl = data_config.train.dataloader
 
     test_loader = (
