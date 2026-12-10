@@ -242,11 +242,12 @@ def test_init_generates_valid_project(models: list[str], dataset: str, trainer: 
         is_hf_backed = dataset_spec.builder_symbol == "datasets.load_dataset"
 
         data_config = generated_config["data"]
-        split_configs = (
-            [data_config]
-            if "dataset" in data_config
-            else [data_config[split] for split in ("train", "val", "test") if data_config.get(split)]
-        )
+        if "dataset" in data_config:
+            split_configs = [data_config]
+            if data_config.get("test"):
+                split_configs.append(data_config["test"])
+        else:
+            split_configs = [data_config[split] for split in ("train", "val", "test") if data_config.get(split)]
 
         for split_config in split_configs:
             if is_hf_backed:

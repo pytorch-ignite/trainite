@@ -244,3 +244,51 @@ class PythonEduDataConfig(DataWithAutoSplit):
     dataset: PythonEduDatasetConfig = Field(default_factory=PythonEduDatasetConfig)
     transform: PythonEduTransformConfig = Field(default_factory=PythonEduTransformConfig)
     dataloader: DataLoaderConfig = Field(default_factory=lambda: DataLoaderConfig(batch_size=32, shuffle=True))
+
+
+class ArithmeticAdditionDatasetConfig(DatasetConfig):
+    target: str = Field(
+        default="trainite.datasets.arithmetic_addition.ArithmeticAdditionDataset",
+        alias="_target_",
+    )
+    size: int = Field(default=10000, gt=0)
+    min_digits: int = Field(default=2, gt=0)
+    max_digits: int = Field(default=4, gt=0)
+    seed: int = 42
+    reverse_digits: bool = False
+    pad_to_width: bool = False
+    allow_duplicates: bool = False
+
+    @model_validator(mode="after")
+    def validate_digit_range(self) -> Self:
+        if self.min_digits > self.max_digits:
+            raise ValueError("min_digits must be <= max_digits")
+        if self.pad_to_width and self.reverse_digits:
+            raise ValueError("pad_to_width and reverse_digits are separate formats; pick one")
+        return self
+
+
+def _arithmetic_test_split() -> SplitConfig:
+    return SplitConfig(
+        dataset=ArithmeticAdditionDatasetConfig(size=1000, min_digits=5, max_digits=5, seed=200),
+        transform=PromptCompletionTransformConfig(
+            _target_="trainite.datasets.arithmetic_addition.PromptCompletionTransform"
+        ),
+        dataloader=DataLoaderConfig(batch_size=32, shuffle=False),
+    )
+
+
+class ArithmeticAdditionDataConfig(DataWithAutoSplit):
+    dataset: ArithmeticAdditionDatasetConfig = Field(default_factory=ArithmeticAdditionDatasetConfig)
+    transform: PromptCompletionTransformConfig = Field(
+        default_factory=lambda: PromptCompletionTransformConfig(
+            _target_="trainite.datasets.arithmetic_addition.PromptCompletionTransform"
+        )
+    )
+    test: SplitConfig | None = Field(default_factory=_arithmetic_test_split)
+    dataloader: DataLoaderConfig = Field(
+        default_factory=lambda: DataLoaderConfig(
+            batch_size=32,
+            shuffle=True,
+        )
+    )
