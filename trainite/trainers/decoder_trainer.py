@@ -14,10 +14,7 @@ from torch import nn
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
-from trainite.config.base import (
-    ProjectConfig,
-    TrainerConfig,
-)
+from trainite.config.base import ProjectConfig, TrainerConfig
 
 from trainite.shared.utils import (
     attach_early_stopping,
@@ -114,9 +111,7 @@ class Trainer:
             config.data,
             self.tokenizer,
             config.seed,
-            collate_fn_target=config.model.collate_fn_target,
-            pack=self.trainer_config.pack,
-            pack_max_seq_len=self.trainer_config.pack_max_seq_len,
+            collate_config=self.trainer_config.collate_fn,
             ignore_index=self.ignore_index,
         )
         self.model = build_model(
@@ -125,10 +120,10 @@ class Trainer:
         self.optimizer = instantiate(config.optimizer, params=self.model.parameters())
         self.epochs: int = self.trainer_config.epochs
         self.grad_clip_norm: float | None = getattr(self.trainer_config, "grad_clip_norm", None)
-        self.inference_every_epochs = self.trainer_config.inference_every_epochs
-        self.inference_num_samples = self.trainer_config.inference_num_samples
-        self.max_inference_new_tokens = self.trainer_config.max_inference_new_tokens
-        self.inference_temperature = self.trainer_config.inference_temperature
+        self.inference_every_epochs = getattr(self.trainer_config, "inference_every_epochs", None)
+        self.inference_num_samples = getattr(self.trainer_config, "inference_num_samples", 5)
+        self.max_inference_new_tokens = getattr(self.trainer_config, "max_inference_new_tokens", 16)
+        self.inference_temperature = getattr(self.trainer_config, "inference_temperature", None)
 
         # Prepare components for distributed execution and mixed precision
         (
@@ -271,6 +266,8 @@ class Trainer:
         forward_kwargs = dict(self.train_forward_kwargs)
         if (position_ids := batch.get("position_ids")) is not None:
             forward_kwargs["position_ids"] = position_ids.to(self.device)
+        if (doc_mask := batch.get("doc_mask")) is not None:
+            forward_kwargs["doc_mask"] = doc_mask.to(self.device)
         outputs = self.model(inputs, attention_mask=attention_mask, **forward_kwargs)
         logits = outputs if isinstance(outputs, torch.Tensor) else outputs[0]
         loss = self.criterion(outputs, targets)
@@ -619,7 +616,8 @@ class CausalLMCollateFn:
     Contract:
         - ``pack=False``: left-pads ``input_ids``, ``attention_mask``, ``labels``.
         - ``pack=True``: bin-packs items up to ``max_seq_len`` (right-padded) and
-          adds ``position_ids`` resetting from ``0`` per packed sequence.
+          adds ``position_ids`` resetting from ``0`` per packed sequence plus a
+          ``doc_mask`` (B, S, S) isolating attention within each sequence.
     """
 
     def __init__(
@@ -677,6 +675,13 @@ class CausalLMCollateFn:
                 bin_lens.append(n)
 
         pos_range = torch.arange(max_item_len, dtype=torch.long)
+        position_ids = pad_sequence(
+            [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
+            batch_first=True,
+            padding_value=0,
+        )
+        # Documents start wherever position_ids resets, so this is the single mask derivation.
+        doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
         return {
             "input_ids": pad_sequence(
                 [torch.cat([x.train_input_ids for x in b]) for b in bins],
@@ -693,9 +698,6 @@ class CausalLMCollateFn:
                 batch_first=True,
                 padding_value=self.ignore_index,
             ),
-            "position_ids": pad_sequence(
-                [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
-                batch_first=True,
-                padding_value=0,
-            ),
+            "position_ids": position_ids,
+            "doc_mask": doc_ids[:, :, None] == doc_ids[:, None, :],
         }

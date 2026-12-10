@@ -10,7 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field
 from trainite.config.base import (
     DataConfigBase,
     DatasetConfig,
+    LossConfig,
     ModelConfig,
+    OptimizerConfig as BaseOptimizerConfig,
     OutputConfig,
     PreprocessorConfig,
     ProjectConfig,
@@ -204,6 +206,8 @@ def make_dummy_config(root_dir: Path, device: str | None = None) -> ProjectConfi
         project_name="test_proj",
         preprocessor=PreprocessorConfig(_target_="builtins.dict"),
         model=ModelConfig(_target_="builtins.dict"),
+        optimizer=BaseOptimizerConfig(_target_="builtins.dict"),
+        loss=LossConfig(_target_="builtins.dict"),
         output=OutputConfig(root=str(root_dir), run_name="test_run"),
         trainer=TrainerConfig(),
         data=DataConfigBase(

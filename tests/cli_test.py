@@ -217,7 +217,7 @@ def test_init_generates_valid_project(models: list[str], dataset: str, trainer: 
         assert generated_config["project_name"] == project_dir.name
         assert generated_config["output"]["run_name"] == (f"{models[0]}__{dataset}".replace("-", "_"))
         assert generated_config["model"]["_target_"].startswith("models.")
-        assert generated_config["model"]["collate_fn_target"] == "trainer.CausalLMCollateFn"
+        assert generated_config["trainer"]["collate_fn"]["_target_"] == "trainer.CausalLMCollateFn"
         expected_loss_target = (
             f"models.{model_specs[0].name}.GemmaMoECausalLMLoss"
             if models[0] == "gemma4-moe"
@@ -600,7 +600,7 @@ def test_primary_model_drives_generated_config(tmp_path):
     # The primary model drives config.yaml and the run name even though it is
     # not first in the selection.
     assert "basic_transformer" in generated_config["model"]["_target_"]
-    assert generated_config["model"]["collate_fn_target"] == "trainer.CausalLMCollateFn"
+    assert generated_config["trainer"]["collate_fn"]["_target_"] == "trainer.CausalLMCollateFn"
     assert generated_config["loss"]["_target_"] == "trainer.CausalLMCrossEntropyLoss"
     assert generated_config["output"]["run_name"] == "basic_transformer__string_reverse"
 

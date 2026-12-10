@@ -28,9 +28,10 @@ from trainite.config.base import (
     TransformConfig,
 )
 from trainite.trainers.decoder_trainer import CausalLMCollateFn, CausalLMCrossEntropyLoss, Trainer, _flatten
-from trainite.config.base import ProjectConfig, TrainerConfig
+from trainite.config.base import ProjectConfig
+from trainite.config.trainers import CausalLMCollateFnConfig, DecoderTrainerConfig
 from trainite.config.datasets import StringReverseDataConfig, StringReverseDatasetConfig
-from trainite.config.loss import Gemma4MoELoss
+from trainite.config.loss import CausalLMLoss, Gemma4MoELoss
 from trainite.config.models import RoPETransformerModelConfig
 from trainite.datasets.string_reverse import (
     DatapointModel,
@@ -227,6 +228,7 @@ def project_config(temp_run_dir):
             hidden_size=8,
         ),
         optimizer=OptimizerConfig(_target_="torch.optim.AdamW", lr=1e-3),
+        loss=CausalLMLoss(),
         data=DataConfigBase(
             train=SplitConfig(
                 dataset=cc(
@@ -247,12 +249,13 @@ def project_config(temp_run_dir):
                 dataloader=DataLoaderConfig(batch_size=4, num_workers=0),
             ),
         ),
-        trainer=TrainerConfig(
+        trainer=DecoderTrainerConfig(
             epochs=1,
             log_every_steps=1,
             inference_every_epochs=None,
             inference_num_samples=4,
             max_inference_new_tokens=10,
+            collate_fn=None,
         ),
         output=OutputConfig(root=str(temp_run_dir), run_name="test_run"),
         device=None,
@@ -451,7 +454,7 @@ def test_decoder_trainer_test_loads_best_checkpoint(project_config, temp_run_dir
 
 
 def test_decoder_trainer_dataloader_collate_fn(project_config):
-    project_config.model.collate_fn_target = target_path(dummy_collate_fn)
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig(_target_=target_path(dummy_collate_fn))
     trainer = create_trainer_from_config(project_config)
     assert trainer.train_loader is not None
     assert trainer.train_loader.collate_fn is dummy_collate_fn
@@ -474,6 +477,7 @@ def test_decoder_trainer_builds_train_and_val_loaders_from_ratios(tmp_path):
             vocab_size=100,
             hidden_size=32,
         ),
+        loss=CausalLMLoss(),
         data=DataWithAutoSplit(
             dataset=cc(
                 SimpleDataset,
@@ -483,7 +487,7 @@ def test_decoder_trainer_builds_train_and_val_loaders_from_ratios(tmp_path):
             ),
             val_ratio=0.2,
         ),
-        trainer=TrainerConfig(epochs=1),
+        trainer=DecoderTrainerConfig(epochs=1),
         output=OutputConfig(root=str(tmp_path), run_name="test"),
     )
 
@@ -507,6 +511,7 @@ def test_decoder_trainer_builds_train_val_and_standalone_test_loaders(tmp_path):
             vocab_size=100,
             hidden_size=32,
         ),
+        loss=CausalLMLoss(),
         data=DataWithAutoSplit(
             dataset=cc(
                 SimpleDataset,
@@ -525,7 +530,7 @@ def test_decoder_trainer_builds_train_val_and_standalone_test_loaders(tmp_path):
                 dataloader=DataLoaderConfig(batch_size=8),
             ),
         ),
-        trainer=TrainerConfig(epochs=1),
+        trainer=DecoderTrainerConfig(epochs=1),
         output=OutputConfig(root=str(tmp_path), run_name="test"),
     )
 
@@ -590,12 +595,7 @@ def test_decoder_trainer_early_stopping_patience(project_config):
 
 
 def test_decoder_trainer_dataloader_class_collate_fn(project_config):
-    project_config.model = cc(
-        SimpleModel,
-        vocab_size=10,
-        hidden_size=8,
-        collate_fn_target=target_path(DummyClassCollateFn),
-    )
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig(_target_=target_path(DummyClassCollateFn))
     trainer = create_trainer_from_config(project_config)
     assert trainer.train_loader is not None
     assert isinstance(trainer.train_loader.collate_fn, DummyClassCollateFn)
@@ -620,18 +620,14 @@ def test_decoder_trainer_dataloader_class_collate_fn(project_config):
 )
 def test_invalid_inference_params_rejected(kwargs):
     with pytest.raises(ValidationError):
-        TrainerConfig(**kwargs)
+        DecoderTrainerConfig(**kwargs)
 
 
 def test_setup_inference_and_log_success(project_config, temp_run_dir):
     project_config.trainer.inference_every_epochs = 1
     project_config.trainer.max_inference_new_tokens = 32
-    project_config.model = cc(
-        GenerativeModel,
-        vocab_size=10,
-        hidden_size=8,
-        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
-    )
+    project_config.model = cc(GenerativeModel, vocab_size=10, hidden_size=8)
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig()
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
         GenerativeDataset,
@@ -654,12 +650,8 @@ def test_setup_inference_and_log_success(project_config, temp_run_dir):
 
 def test_log_inference_passes_temperature(project_config, temp_run_dir):
     project_config.trainer.inference_temperature = 0.8
-    project_config.model = cc(
-        GenerativeModel,
-        vocab_size=10,
-        hidden_size=8,
-        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
-    )
+    project_config.model = cc(GenerativeModel, vocab_size=10, hidden_size=8)
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig()
     transform = cc(DummyTransform)
     project_config.data.train.dataset = cc(
         GenerativeDataset,
@@ -967,23 +959,22 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
         project_name="pack_test",
         preprocessor=cc(CharTokenizer, charset="@alpha"),
         model=RoPETransformerModelConfig(
-            collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
             hidden_size=16,
             num_layers=1,
             num_heads=2,
             feedforward_dim=32,
             dropout=0.0,
         ),
+        loss=CausalLMLoss(),
         data=StringReverseDataConfig(
             dataset=StringReverseDatasetConfig(per_seq_size=10, min_seq_len=2, max_seq_len=4),
             dataloader=DataLoaderConfig(batch_size=4, shuffle=True, num_workers=0),
         ),
-        trainer=TrainerConfig(
+        trainer=DecoderTrainerConfig(
             epochs=1,
             log_every_steps=1,
             early_stopping_patience=None,
-            pack=True,
-            pack_max_seq_len=24,
+            collate_fn=CausalLMCollateFnConfig(pack=True, pack_max_seq_len=24),
         ),
         output=OutputConfig(root=str(tmp_path), run_name="pack_run"),
         device="cpu",
@@ -1003,7 +994,6 @@ def test_trainer_with_packing_uses_left_padded_eval_loader(tmp_path):
 def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_config):
     project_config.model = cc(
         RoPETransformerModel,
-        collate_fn_target="trainite.trainers.decoder_trainer.CausalLMCollateFn",
         hidden_size=16,
         num_layers=1,
         num_heads=2,
@@ -1014,8 +1004,7 @@ def test_trainer_explicit_splits_with_packing_and_none_eos_generate(project_conf
     project_config.data.train.transform = cc(PromptCompletionTransform)
     project_config.data.val.dataset = cc(StringReverseDataset, per_seq_size=4, min_seq_len=2, max_seq_len=3)
     project_config.data.val.transform = cc(PromptCompletionTransform)
-    project_config.trainer.pack = True
-    project_config.trainer.pack_max_seq_len = 24
+    project_config.trainer.collate_fn = CausalLMCollateFnConfig(pack=True, pack_max_seq_len=24)
 
     trainer = create_trainer_from_config(project_config)
     assert "position_ids" in next(iter(trainer.train_loader))
@@ -1071,6 +1060,11 @@ def test_causal_lm_collate_fn(pack):
         ]
         assert (collated["attention_mask"][0] == 1).all()
         assert (collated["labels"][1, 3:] == -1).all()
+        # doc_mask isolates the three documents packed into row 0.
+        assert collated["doc_mask"].shape == (2, 10, 10)
+        assert collated["doc_mask"][0, 0, 0]
+        assert not collated["doc_mask"][0, 0, 4]
+        assert not collated["doc_mask"][0, 3, 4]
 
 
 def test_causal_lm_collate_fn_pack_rejects_oversized_item():

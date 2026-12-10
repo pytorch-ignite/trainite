@@ -4,15 +4,15 @@ from trainite.config.base import (
     DataConfigBase,
     DataLoaderConfig,
     DatasetConfig,
-    LossConfig,
     ModelConfig,
     OptimizerConfig,
     OutputConfig,
     PreprocessorConfig,
     ProjectConfig,
     SplitConfig,
-    TrainerConfig,
 )
+from trainite.config.loss import CausalLMLoss
+from trainite.config.trainers import DecoderTrainerConfig
 from trainite.trainers.decoder_trainer import Trainer
 
 
@@ -23,7 +23,7 @@ def run() -> None:
         preprocessor=PreprocessorConfig(_target_="tests.trainers.decoder_trainer_test.DummyTokenizer"),
         model=ModelConfig(_target_="tests.trainers.decoder_trainer_test.SimpleModel"),
         optimizer=OptimizerConfig(_target_="torch.optim.SGD", lr=0.01),
-        loss=LossConfig(),
+        loss=CausalLMLoss(),
         data=DataConfigBase(
             train=SplitConfig(
                 dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.SimpleDataset", size=8),
@@ -38,7 +38,7 @@ def run() -> None:
                 dataloader=DataLoaderConfig(batch_size=4, num_workers=0),
             ),
         ),
-        trainer=TrainerConfig(epochs=1, log_every_steps=1),
+        trainer=DecoderTrainerConfig(epochs=1, log_every_steps=1),
         output=OutputConfig(root=run_dir, run_name="run"),
         logger="tensorboard",
         device=None,

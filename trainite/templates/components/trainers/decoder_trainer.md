@@ -100,11 +100,11 @@ Number of random prompt samples to generate and log during the evaluation infere
 ### `max_inference_new_tokens`
 Maximum number of new tokens to generate per sample.
 
-### `pack`
-When `true`, packs multiple training sequences into shared rows using First-Fit Decreasing bin-packing and passes `position_ids` resetting at each sequence boundary. Models must accept `position_ids` and isolate attention per packed sequence; validation, test, and training-set metric evaluation stay left-padded.
+### `collate_fn`
+Batch construction config, defaulting to `CausalLMCollateFn`. Set `_target_` to a custom collate class/function, or `null` to use the DataLoader default. Nested options:
 
-### `pack_max_seq_len`
-Maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
+- `pack`: when `true`, packs multiple training sequences into shared rows using First-Fit Decreasing bin-packing and emits `position_ids` (resetting at each sequence boundary) plus a `doc_mask` isolating attention per packed sequence. Validation, test, and training-set metric evaluation stay left-padded.
+- `pack_max_seq_len`: maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
 
 ## Distributed Training (Multi-GPU)
 

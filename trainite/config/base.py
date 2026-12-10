@@ -9,7 +9,6 @@ import yaml
 class ModelConfig(BaseModel):
     model_config = ConfigDict(extra="allow", validate_assignment=True)
     target: str = Field(alias="_target_")
-    collate_fn_target: str | None = None
 
 
 class PreprocessorConfig(BaseModel):
@@ -41,8 +40,23 @@ class OptimizerConfig(BaseModel):
 
 class LossConfig(BaseModel):
     model_config = ConfigDict(extra="allow", validate_assignment=True)
-    target: str = Field(alias="_target_", default="trainite.trainers.decoder_trainer.CausalLMCrossEntropyLoss")
+    target: str = Field(alias="_target_")
     ignore_index: int = -100
+
+
+class CollateFnConfig(BaseModel):
+    model_config = ConfigDict(extra="allow", validate_assignment=True)
+    target: str = Field(alias="_target_")
+
+
+class TrainerConfig(BaseModel):
+    model_config = ConfigDict(extra="allow", validate_assignment=True)
+    epochs: int = Field(default=3, gt=0)
+    precision: Literal["float32", "fp16", "bf16"] = "float32"
+    log_every_steps: int = Field(default=10, gt=0)
+    early_stopping_patience: int | None = Field(default=3, gt=0)
+    grad_clip_norm: float | None = Field(default=None, gt=0.0)
+    collate_fn: CollateFnConfig | None = None
 
 
 class DataLoaderConfig(BaseModel):
@@ -75,28 +89,13 @@ class DataWithAutoSplit(BaseModel):
     test: SplitConfig | None = None
 
 
-class TrainerConfig(BaseModel):
-    model_config = ConfigDict(extra="allow", validate_assignment=True)
-    epochs: int = Field(default=3, gt=0)
-    precision: Literal["float32", "fp16", "bf16"] = "float32"
-    log_every_steps: int = Field(default=10, gt=0)
-    early_stopping_patience: int | None = Field(default=3, gt=0)
-    inference_every_epochs: int | None = Field(default=None, gt=0)
-    inference_num_samples: int = Field(default=5, gt=0)
-    max_inference_new_tokens: int = Field(default=16, gt=0)
-    inference_temperature: float | None = Field(default=None, gt=0)
-    grad_clip_norm: float | None = Field(default=None, gt=0.0)
-    pack: bool = False
-    pack_max_seq_len: int | None = Field(default=None, gt=0)
-
-
 class ProjectConfig(BaseModel):
     model_config = ConfigDict(validate_assignment=True)
     project_name: str
     preprocessor: PreprocessorConfig
     model: ModelConfig
     optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
-    loss: LossConfig = Field(default_factory=LossConfig)
+    loss: LossConfig
     data: DataConfigBase | DataWithAutoSplit
     trainer: TrainerConfig = Field(default_factory=TrainerConfig)
     output: OutputConfig

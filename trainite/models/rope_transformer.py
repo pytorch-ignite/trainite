@@ -263,6 +263,7 @@ class RoPETransformerModel(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         B, S = input_ids.shape
         # Scale embedding by sqrt(d_model) to keep magnitude in a reasonable range
@@ -277,12 +278,9 @@ class RoPETransformerModel(nn.Module):
         elif attention_mask is None and (input_ids == self.embedding.padding_idx).any().item():
             padding_mask = (input_ids != self.embedding.padding_idx).reshape(B, 1, 1, S)
 
-        if position_ids is not None:
-            # Separate packed sequences wherever position_ids resets (diff != 1).
-            doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
-            if (doc_ids[:, -1] > 0).any().item():
-                doc_mask = (doc_ids[:, :, None] == doc_ids[:, None, :]).unsqueeze(1)
-                padding_mask = doc_mask if padding_mask is None else (doc_mask & padding_mask)
+        if doc_mask is not None:
+            doc_mask = doc_mask.unsqueeze(1)
+            padding_mask = doc_mask if padding_mask is None else (doc_mask & padding_mask)
 
         for block in self.blocks:
             x = block(x, cos, sin, padding_mask=padding_mask)

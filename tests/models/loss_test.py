@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from trainite.config.base import LossConfig
+from trainite.config.loss import CausalLMLoss
 from trainite.config.registry import MODEL_SPECS
 from trainite.shared.utils import instantiate
 
@@ -10,7 +10,7 @@ from trainite.shared.utils import instantiate
 @pytest.mark.parametrize("model", ["basic-transformer", "rope-transformer", "gemma4-dense"])
 @pytest.mark.parametrize("flatten", [False, True])
 def test_model_cross_entropy_wrapper(model, flatten):
-    loss_cfg_cls = MODEL_SPECS[model].loss_config_cls or LossConfig
+    loss_cfg_cls = MODEL_SPECS[model].loss_config_cls or CausalLMLoss
     criterion = instantiate(loss_cfg_cls(ignore_index=-7))
     logits = torch.randn(2, 3, 5, requires_grad=True)
     labels = torch.tensor([[-7, 1, 2], [3, 4, 0]])

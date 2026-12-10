@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pytest
 
-from trainite.config.registry import REGISTRY, DatasetSpec, ModelSpec
+from trainite.config.registry import REGISTRY, DatasetSpec, ModelSpec, TrainerSpec
 from trainite.shared.utils import get_target
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +32,5 @@ def test_registry_spec_resolves(spec):
     if isinstance(spec, DatasetSpec):
         get_target(spec.dataset_config_cls_path)
 
-    if isinstance(spec, ModelSpec) and spec.collate_fn_target is not None:
-        get_target(spec.collate_fn_target)
-
-    if isinstance(spec, ModelSpec) and spec.loss_config_cls_path is not None:
+    if isinstance(spec, (ModelSpec, TrainerSpec)) and spec.loss_config_cls_path is not None:
         get_target(spec.loss_config_cls_path)

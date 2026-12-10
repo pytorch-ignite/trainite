@@ -439,14 +439,9 @@ class Gemma4DenseModel(nn.Module):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        doc_mask: torch.Tensor | None = None
-        if position_ids is not None:
-            # Separate packed sequences wherever explicit position_ids resets (diff != 1).
-            doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
-            if (doc_ids[:, -1] > 0).any().item():
-                doc_mask = doc_ids[:, :, None] == doc_ids[:, None, :]
-        elif attention_mask is not None and attention_mask.ndim == 2:
+        if position_ids is None and attention_mask is not None and attention_mask.ndim == 2:
             position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
 
         hidden_states = self.token_embedding(input_ids) * self.embedding_scale

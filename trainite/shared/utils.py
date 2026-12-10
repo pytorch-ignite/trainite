@@ -207,26 +207,26 @@ def create_dataloader(
     dataset: Dataset,
     dl_config: Any,
     tokenizer: Any,
+    collate_config: Any = None,
     shuffle: bool | None = None,
-    collate_fn_target: str | None = None,
-    pack: bool = False,
-    max_seq_len: int | None = None,
     ignore_index: int = -100,
 ) -> DataLoader:
     dl_kwargs = dl_config.model_dump(exclude={"shuffle"})
     if shuffle is None:
         shuffle = getattr(dl_config, "shuffle", False)
     collate_fn = None
-    if collate_fn_target:
-        target_symbol = get_target(collate_fn_target)
+    if collate_config is not None:
+        target_symbol = get_target(collate_config.target)
         if isinstance(target_symbol, type):
+            collate_extra = collate_config.model_dump(exclude={"target", "pack", "pack_max_seq_len"})
             collate_kwargs = _inject_if_accepted(
                 target_symbol,
                 allow_var_kwargs=False,
                 tokenizer=tokenizer,
-                pack=pack,
-                max_seq_len=max_seq_len,
+                pack=getattr(collate_config, "pack", False),
+                max_seq_len=getattr(collate_config, "pack_max_seq_len", None),
                 ignore_index=ignore_index,
+                **collate_extra,
             )
             collate_fn = target_symbol(**collate_kwargs)
         else:
@@ -234,12 +234,16 @@ def create_dataloader(
     return DataLoader(dataset, shuffle=shuffle, collate_fn=collate_fn, **dl_kwargs)
 
 
+def _eval_collate_config(collate_config: Any) -> Any:
+    if collate_config is None or not getattr(collate_config, "pack", False):
+        return collate_config
+    return collate_config.model_copy(update={"pack": False})
+
+
 def _loader_from_split(
     split_config: Any,
     tokenizer: Any,
-    collate_fn_target: str | None = None,
-    pack: bool = False,
-    pack_max_seq_len: int | None = None,
+    collate_config: Any = None,
     ignore_index: int = -100,
 ) -> DataLoader:
     """Build a DataLoader from a single split config."""
@@ -248,9 +252,7 @@ def _loader_from_split(
         ds,
         split_config.dataloader,
         tokenizer,
-        collate_fn_target=collate_fn_target,
-        pack=pack,
-        max_seq_len=pack_max_seq_len if pack else None,
+        collate_config=collate_config,
         ignore_index=ignore_index,
     )
 
@@ -258,27 +260,15 @@ def _loader_from_split(
 def _loaders_from_splits(
     data_config: DataConfigBase,
     tokenizer: Any,
-    collate_fn_target: str | None = None,
-    pack: bool = False,
-    pack_max_seq_len: int | None = None,
+    collate_config: Any = None,
     ignore_index: int = -100,
 ) -> tuple[DataLoader, DataLoader]:
     """Build train/val DataLoaders from explicitly defined split configs."""
+    # Packing is a training-only optimization; evaluation stays unpacked so metrics see whole sequences.
+    eval_collate = _eval_collate_config(collate_config)
     return (
-        _loader_from_split(
-            data_config.train,
-            tokenizer,
-            collate_fn_target=collate_fn_target,
-            pack=pack,
-            pack_max_seq_len=pack_max_seq_len,
-            ignore_index=ignore_index,
-        ),
-        _loader_from_split(
-            data_config.val,
-            tokenizer,
-            collate_fn_target=collate_fn_target,
-            ignore_index=ignore_index,
-        ),
+        _loader_from_split(data_config.train, tokenizer, collate_config=collate_config, ignore_index=ignore_index),
+        _loader_from_split(data_config.val, tokenizer, collate_config=eval_collate, ignore_index=ignore_index),
     )
 
 
@@ -286,9 +276,7 @@ def _loaders_from_ratios(
     data_config: DataWithAutoSplit,
     tokenizer: Any,
     seed: int,
-    collate_fn_target: str | None = None,
-    pack: bool = False,
-    pack_max_seq_len: int | None = None,
+    collate_config: Any = None,
     ignore_index: int = -100,
 ) -> tuple[DataLoader, DataLoader]:
     """Build train/val DataLoaders by randomly splitting a single dataset by ratio."""
@@ -306,22 +294,21 @@ def _loaders_from_ratios(
         generator=torch.Generator().manual_seed(seed),
     )
     dl = data_config.dataloader
+    eval_collate = _eval_collate_config(collate_config)
     train_loader = create_dataloader(
         train_ds,
         dl,
         tokenizer,
+        collate_config=collate_config,
         shuffle=True,
-        collate_fn_target=collate_fn_target,
-        pack=pack,
-        max_seq_len=pack_max_seq_len if pack else None,
         ignore_index=ignore_index,
     )
     val_loader = create_dataloader(
         val_ds,
         dl,
         tokenizer,
+        collate_config=eval_collate,
         shuffle=False,
-        collate_fn_target=collate_fn_target,
         ignore_index=ignore_index,
     )
     return train_loader, val_loader
@@ -331,24 +318,24 @@ def build_dataloaders(
     data_config: Any,
     tokenizer: Any,
     seed: int,
-    collate_fn_target: str | None = None,
-    pack: bool = False,
-    pack_max_seq_len: int | None = None,
+    collate_config: Any = None,
     ignore_index: int = -100,
 ) -> tuple[DataLoader, DataLoader | None, DataLoader, DataLoader | None]:
     """Build ``(train_loader, train_eval_loader, val_loader, test_loader)`` from a data config.
 
-    When ``pack=True``, ``train_eval_loader`` is an unpacked (left-padded, ``shuffle=False``)
-    loader over the training split for consistent evaluation metrics; otherwise it is ``None``.
+    When the collate config enables packing, ``train_eval_loader`` is an unpacked (left-padded,
+    ``shuffle=False``) loader over the training split for consistent evaluation metrics; otherwise it is ``None``.
     """
+    # shortcut: packed evaluation is unsupported (distributed gather drops packed rows); use local token
+    # sums + sync_all_reduce if eval packing is ever needed.
     if isinstance(data_config, DataWithAutoSplit):
         train_loader, val_loader = _loaders_from_ratios(
-            data_config, tokenizer, seed, collate_fn_target, pack, pack_max_seq_len, ignore_index
+            data_config, tokenizer, seed, collate_config, ignore_index
         )
         train_dl = data_config.dataloader
     else:
         train_loader, val_loader = _loaders_from_splits(
-            data_config, tokenizer, collate_fn_target, pack, pack_max_seq_len, ignore_index
+            data_config, tokenizer, collate_config, ignore_index
         )
         train_dl = data_config.train.dataloader
 
@@ -356,7 +343,7 @@ def build_dataloaders(
         _loader_from_split(
             data_config.test,
             tokenizer,
-            collate_fn_target=collate_fn_target,
+            collate_config=_eval_collate_config(collate_config),
             ignore_index=ignore_index,
         )
         if data_config.test is not None
@@ -368,11 +355,11 @@ def build_dataloaders(
             train_loader.dataset,
             train_dl,
             tokenizer,
+            collate_config=_eval_collate_config(collate_config),
             shuffle=False,
-            collate_fn_target=collate_fn_target,
             ignore_index=ignore_index,
         )
-        if pack
+        if getattr(collate_config, "pack", False)
         else None
     )
     return train_loader, train_eval_loader, val_loader, test_loader
