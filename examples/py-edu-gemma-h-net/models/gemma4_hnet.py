@@ -4,7 +4,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from models.gemma4_dense import build_gemma4_layers
+from models.gemma4_dense import build_gemma4_layers, doc_mask_from_positions
 
 
 class RoutingModule(nn.Module):
@@ -22,6 +22,7 @@ class RoutingModule(nn.Module):
         self,
         hidden_states: torch.Tensor,
         attention_mask: torch.Tensor,
+        doc_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         mask = attention_mask.bool()
         q = F.normalize(self.q_proj(hidden_states).float(), dim=-1, eps=1e-6)
@@ -32,9 +33,10 @@ class RoutingModule(nn.Module):
             cos_sim = (q[:, 1:] * k[:, :-1]).sum(dim=-1)
             probs[:, 1:] = (0.5 * (1.0 - cos_sim)).clamp(0.0, 1.0)
 
-        # Anchor p=1 on each sequence's first non-pad token and p=0 on pads so left-padding never leaks.
-        first_real = mask & ~F.pad(mask[:, :-1], (1, 0), value=False)
-        probs = torch.where(first_real, torch.ones_like(probs), probs)
+        # Anchor p=1 on each sequence's first non-pad token and at packed document boundaries.
+        new_doc = doc_ids != F.pad(doc_ids[:, :-1], (1, 0), value=-1)
+        anchor = mask & (~F.pad(mask[:, :-1], (1, 0), value=False) | new_doc)
+        probs = torch.where(anchor, torch.ones_like(probs), probs)
         probs = torch.where(mask, probs, torch.zeros_like(probs))
 
         boundaries = (probs >= 0.5) & mask
@@ -54,7 +56,8 @@ def _chunk(
     hidden_states: torch.Tensor,
     probs: torch.Tensor,
     boundaries: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    doc_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     batch_size, _, hidden_size = hidden_states.shape
     # shortcut: .item() syncs device; replace with fixed chunk capacity if torch.compile / graph capture is needed.
     max_chunks = max(1, int(boundaries.sum(dim=-1).max().item()))
@@ -68,7 +71,9 @@ def _chunk(
     chunk_probs[batch_idx, chunk_idx] = probs[batch_idx, seq_idx]
     chunk_mask = boundaries.new_zeros(batch_size, max_chunks)
     chunk_mask[batch_idx, chunk_idx] = True
-    return chunks, chunk_probs, chunk_mask, chunk_ids.clamp(min=0)
+    chunk_doc_ids = doc_ids.new_zeros(batch_size, max_chunks)
+    chunk_doc_ids[batch_idx, chunk_idx] = doc_ids[batch_idx, seq_idx]
+    return chunks, chunk_probs, chunk_mask, chunk_doc_ids, chunk_ids.clamp(min=0)
 
 
 def _dechunk(
@@ -126,21 +131,31 @@ class HNetStage(nn.Module):
         attention_mask: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        doc_ids, doc_mask = doc_mask_from_positions(position_ids)
         x = hidden_states
         for layer in self.encoder:
-            x = layer(x, position_ids, attention_mask)
+            x = layer(x, position_ids, attention_mask, doc_mask=doc_mask)
 
-        probs, boundaries, confidence, routing_stat = self.routing(x, attention_mask)
-        chunks, chunk_probs, chunk_mask, plug_back_idx = _chunk(x, probs, boundaries)
+        probs, boundaries, confidence, routing_stat = self.routing(x, attention_mask, doc_ids)
+        chunks, chunk_probs, chunk_mask, chunk_doc_ids, plug_back_idx = _chunk(x, probs, boundaries, doc_ids)
         main_in = self.proj_in(chunks)
-        chunk_pos_ids = (chunk_mask.to(torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+
+        if doc_mask is None:
+            chunk_pos_ids = (chunk_mask.to(torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+            chunk_doc_mask = None
+        else:
+            global_idx = torch.arange(chunk_mask.shape[1], device=chunk_mask.device).expand(chunk_mask.shape[0], -1)
+            chunk_new_doc = chunk_mask & (chunk_doc_ids != F.pad(chunk_doc_ids[:, :-1], (1, 0), value=-1))
+            doc_offset = torch.where(chunk_new_doc, global_idx, 0).cummax(dim=-1).values
+            chunk_pos_ids = torch.where(chunk_mask, global_idx - doc_offset, 0)
+            chunk_doc_mask = chunk_doc_ids[:, :, None] == chunk_doc_ids[:, None, :]
 
         if isinstance(self.main_network, HNetStage):
             main_out, inner_stats = self.main_network(main_in, chunk_mask, chunk_pos_ids)
         else:
             main_out = main_in
             for layer in self.main_network:
-                main_out = layer(main_out, chunk_pos_ids, chunk_mask)
+                main_out = layer(main_out, chunk_pos_ids, chunk_mask, doc_mask=chunk_doc_mask)
             inner_stats = []
 
         dechunked = _dechunk(self.proj_out(main_out), chunk_probs, chunk_mask, plug_back_idx, attention_mask)
@@ -148,7 +163,7 @@ class HNetStage(nn.Module):
         ste_confidence = (1.0 + (confidence - confidence.detach())).to(x.dtype).unsqueeze(-1)
         out = dechunked * ste_confidence + self.residual_proj(x)
         for layer in self.decoder:
-            out = layer(out, position_ids, attention_mask)
+            out = layer(out, position_ids, attention_mask, doc_mask=doc_mask)
         return out, [routing_stat, *inner_stats]
 
 

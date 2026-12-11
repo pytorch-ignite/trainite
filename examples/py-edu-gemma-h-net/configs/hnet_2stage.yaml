@@ -83,6 +83,8 @@ trainer:
   humaneval_batch_size: 16
   humaneval_strip_docstrings: true
   grad_clip_norm: 1.0
+  pack: true
+  pack_max_seq_len: 2048
 output:
   root: outputs
   run_name: gemma4_hnet_2stage__py_edu_13m

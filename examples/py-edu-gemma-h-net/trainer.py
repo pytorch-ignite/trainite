@@ -236,12 +236,20 @@ class Trainer:
             dataset_path=dataset_config.path,
             split=getattr(dataset_config, "split", "train"),
         )
+        self.criterion = instantiate(config.loss)
+        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
+        self.requires_hnet_info = getattr(self.criterion, "requires_hnet_info", False)
+        self.train_forward_kwargs = {"return_routing_info": True} if self.requires_hnet_info else {}
+
         # Build train/val/test DataLoaders from the data config
-        self.train_loader, self.val_loader, self.test_loader = build_dataloaders(
+        train_loader, train_eval_loader, val_loader, test_loader = build_dataloaders(
             config.data,
             self.tokenizer,
             config.seed,
             collate_fn_target=config.model.collate_fn_target,
+            pack=self.trainer_config.pack,
+            pack_max_seq_len=self.trainer_config.pack_max_seq_len,
+            ignore_index=self.ignore_index,
         )
         self.model = build_model(
             config.model, self.device, vocab_size=len(self.tokenizer), pad_token_id=self.tokenizer.pad_token_id
@@ -260,19 +268,24 @@ class Trainer:
         self.humaneval_batch_size = self.trainer_config.humaneval_batch_size
         self.humaneval_strip_docstrings = self.trainer_config.humaneval_strip_docstrings
         self.humaneval_truncate_at_top_level = self.trainer_config.humaneval_truncate_at_top_level
-        self.criterion = instantiate(config.loss)
-        self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
-        self.requires_hnet_info = getattr(self.criterion, "requires_hnet_info", False)
-        self.train_forward_kwargs = {"return_routing_info": True} if self.requires_hnet_info else {}
 
         # Prepare components for distributed execution and mixed precision
-        self.model, self.optimizer, self.train_loader, self.val_loader, self.test_loader = self.accelerator.prepare(
+        (
             self.model,
             self.optimizer,
             self.train_loader,
+            prepared_train_eval_loader,
             self.val_loader,
             self.test_loader,
+        ) = self.accelerator.prepare(
+            self.model,
+            self.optimizer,
+            train_loader,
+            train_eval_loader,
+            val_loader,
+            test_loader,
         )
+        self.train_eval_loader = prepared_train_eval_loader or self.train_loader
 
         self.total_iters: int = len(self.train_loader) * self.epochs
         self.trainer = Engine(self._train_step)
@@ -400,7 +413,10 @@ class Trainer:
             attention_mask = attention_mask.to(self.device)
 
         self.optimizer.zero_grad(set_to_none=True)
-        outputs = self.model(inputs, attention_mask=attention_mask, **self.train_forward_kwargs)
+        forward_kwargs = dict(self.train_forward_kwargs)
+        if (position_ids := batch.get("position_ids")) is not None:
+            forward_kwargs["position_ids"] = position_ids.to(self.device)
+        outputs = self.model(inputs, attention_mask=attention_mask, **forward_kwargs)
         logits = outputs if isinstance(outputs, torch.Tensor) else outputs[0]
         loss = self.criterion(outputs, targets)
 
@@ -471,7 +487,9 @@ class Trainer:
         (potentially much larger) training set every epoch.
         """
         self.logger.info("Evaluating on training set...")
-        self.train_evaluator.run(self.train_loader, epoch_length=min(len(self.train_loader), len(self.val_loader)))
+        self.train_evaluator.run(
+            self.train_eval_loader, epoch_length=min(len(self.train_eval_loader), len(self.val_loader))
+        )
         train_metrics = self.train_evaluator.state.metrics
         epoch = engine.state.epoch
 

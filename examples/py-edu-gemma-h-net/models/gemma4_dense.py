@@ -203,6 +203,7 @@ class Gemma4TextAttention(nn.Module):
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         batch_size, sequence_length, _ = hidden_states.shape
         if position_ids is None:
@@ -245,6 +246,8 @@ class Gemma4TextAttention(nn.Module):
                 allowed = allowed & attention_mask.bool()
             else:
                 raise ValueError("attention_mask must have 2 or 3 dimensions")
+        if doc_mask is not None:
+            allowed = allowed & doc_mask
         if self.sliding_window is not None:
             allowed = allowed & create_sliding_mask(position_ids, self.sliding_window)
 
@@ -347,14 +350,24 @@ class Gemma4DenseBlock(nn.Module):
         hidden_states: torch.Tensor,
         position_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
-        hidden_states = self.attention(self.pre_attention_norm(hidden_states), position_ids, attention_mask)
+        hidden_states = self.attention(
+            self.pre_attention_norm(hidden_states), position_ids, attention_mask, doc_mask=doc_mask
+        )
         hidden_states = residual + self.post_attention_norm(hidden_states)
 
         residual = hidden_states
         dense = self.post_dense_norm(self.dense_mlp(self.pre_dense_norm(hidden_states)))
         return (residual + dense) * self.layer_scale
+
+
+def doc_mask_from_positions(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Return per-position document IDs and attention isolation mask when sequences are packed."""
+    doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+    doc_mask = (doc_ids[:, :, None] == doc_ids[:, None, :]) if (doc_ids[:, -1] > 0).any().item() else None
+    return doc_ids, doc_mask
 
 
 def build_gemma4_layers(
@@ -482,12 +495,15 @@ class Gemma4DenseModel(nn.Module):
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if position_ids is None and attention_mask is not None and attention_mask.ndim == 2:
+        doc_mask: torch.Tensor | None = None
+        if position_ids is not None:
+            _, doc_mask = doc_mask_from_positions(position_ids)
+        elif attention_mask is not None and attention_mask.ndim == 2:
             position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
 
         hidden_states = self.token_embedding(input_ids) * self.embedding_scale
         for layer in self.layers:
-            hidden_states = layer(hidden_states, position_ids, attention_mask)
+            hidden_states = layer(hidden_states, position_ids, attention_mask, doc_mask=doc_mask)
 
         hidden_states = self.final_norm(hidden_states)
         if self.lm_head is not None:
@@ -502,30 +518,91 @@ class Gemma4DenseModel(nn.Module):
 
 
 class CausalLMCollateFn:
-    """Left-pad decoder-only inputs and ignore padded labels."""
+    """Collate causal-LM items with optional First-Fit Decreasing sequence packing."""
 
-    def __init__(self, tokenizer: Any) -> None:
-        self.pad_token_id = getattr(tokenizer, "pad_token_id", None) or 0
+    def __init__(
+        self,
+        tokenizer: Any,
+        pack: bool = False,
+        max_seq_len: int | None = None,
+        ignore_index: int = -100,
+    ) -> None:
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        self.pad_token_id = pad_id if pad_id is not None else 0
+        self.ignore_index = ignore_index
+        self.pack = pack
+        self.max_seq_len = max_seq_len
 
     def __call__(self, batch: list[Any]) -> dict[str, torch.Tensor]:
-        def left_pad(values: list[torch.Tensor], padding_value: int) -> torch.Tensor:
-            return pad_sequence(
-                [value.flip(0) for value in values],
-                batch_first=True,
-                padding_value=padding_value,
-            ).flip(1)
+        if not self.pack:
+            result = {
+                "input_ids": pad_sequence(
+                    [item.train_input_ids for item in batch],
+                    batch_first=True,
+                    padding_value=self.pad_token_id,
+                    padding_side="left",
+                ),
+                "attention_mask": pad_sequence(
+                    [item.attention_mask for item in batch],
+                    batch_first=True,
+                    padding_value=0,
+                    padding_side="left",
+                ),
+                "labels": pad_sequence(
+                    [item.train_label_ids for item in batch],
+                    batch_first=True,
+                    padding_value=self.ignore_index,
+                    padding_side="left",
+                ),
+            }
+            if batch and hasattr(batch[0], "target"):
+                result["target_bytes"] = torch.tensor(
+                    [len(item.target.encode("utf-8")) for item in batch],
+                    dtype=torch.long,
+                )
+            return result
 
-        result = {
-            "input_ids": left_pad([item.train_input_ids for item in batch], self.pad_token_id),
-            "attention_mask": left_pad([item.attention_mask for item in batch], 0),
-            "labels": left_pad([item.train_label_ids for item in batch], -100),
+        max_item_len = max(len(item.train_input_ids) for item in batch)
+        if self.max_seq_len is not None and max_item_len > self.max_seq_len:
+            raise ValueError(f"Item length {max_item_len} exceeds pack max_seq_len={self.max_seq_len}.")
+        cap = self.max_seq_len if self.max_seq_len is not None else max_item_len
+
+        bins: list[list[Any]] = []
+        bin_lens: list[int] = []
+        for item in sorted(batch, key=lambda x: len(x.train_input_ids), reverse=True):
+            n = len(item.train_input_ids)
+            for idx, used in enumerate(bin_lens):
+                if used + n <= cap:
+                    bins[idx].append(item)
+                    bin_lens[idx] += n
+                    break
+            else:
+                bins.append([item])
+                bin_lens.append(n)
+
+        pos_range = torch.arange(max_item_len, dtype=torch.long)
+        return {
+            "input_ids": pad_sequence(
+                [torch.cat([x.train_input_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.pad_token_id,
+            ),
+            "attention_mask": pad_sequence(
+                [torch.cat([x.attention_mask for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
+            "labels": pad_sequence(
+                [torch.cat([x.train_label_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.ignore_index,
+            ),
+            "position_ids": pad_sequence(
+                [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
         }
-        if batch and hasattr(batch[0], "target"):
-            result["target_bytes"] = torch.tensor(
-                [len(item.target.encode("utf-8")) for item in batch],
-                dtype=torch.long,
-            )
-        return result
 
 
 class CausalLMCrossEntropyLoss(nn.CrossEntropyLoss):

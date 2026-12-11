@@ -8,7 +8,7 @@ from datasets import Dataset
 
 from config import ProjectConfig
 from dataset_impl.python_edu import PythonEduTransform
-from models.gemma4_dense import CausalLMCollateFn
+from models.gemma4_dense import CausalLMCollateFn, Gemma4DenseModel
 from models.gemma4_hnet import Gemma4HNetCausalLMLoss, Gemma4HNetModel
 from preprocessors.utf8_bytes import load_utf8_byte_tokenizer
 from trainer import BitsPerByte, Trainer
@@ -117,6 +117,55 @@ class HNetExperimentTests(unittest.TestCase):
             with torch.no_grad():
                 logits_padded = model(padded, attention_mask=mask)
             self.assertLess((logits_a - logits_padded[:, 5:]).abs().max().item(), 1e-5)
+
+    def test_sequence_packing_isolates_documents(self) -> None:
+        torch.manual_seed(7)
+        tok = load_utf8_byte_tokenizer()
+        tf = PythonEduTransform(tok, max_length=256)
+        items = [
+            tf({"prompt": "def add(a, b):\n", "completion": "    return a + b\n"}),
+            tf({"prompt": "def mul(x, y):\n", "completion": "    return x * y\n"}),
+        ]
+        packed = CausalLMCollateFn(tok, pack=True, max_seq_len=128)(items)
+        self.assertEqual(packed["input_ids"].shape[0], 1)
+        self.assertIn("position_ids", packed)
+
+        len0 = len(items[0].train_input_ids)
+        len1 = len(items[1].train_input_ids)
+        unpacked0 = items[0].train_input_ids.unsqueeze(0)
+        unpacked1 = items[1].train_input_ids.unsqueeze(0)
+
+        dense = Gemma4DenseModel(
+            vocab_size=258,
+            hidden_size=32,
+            num_layers=2,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            dense_intermediate_size=64,
+            head_dim=16,
+            layer_pattern="sg",
+            sliding_window=32,
+            global_num_key_value_heads=1,
+            global_head_dim=16,
+            pad_token_id=257,
+        )
+        for model in (dense, self._small_hnet(num_stages=1), self._small_hnet(num_stages=2)):
+            model.eval()
+            with torch.no_grad():
+                packed_logits = model(
+                    packed["input_ids"],
+                    attention_mask=packed["attention_mask"],
+                    position_ids=packed["position_ids"],
+                )
+                logits0 = model(unpacked0)
+                logits1 = model(unpacked1)
+            # Items are sorted longest-first during packing; match each slice by length.
+            first_len, second_len = (len0, len1) if len0 >= len1 else (len1, len0)
+            first_ref, second_ref = (logits0, logits1) if len0 >= len1 else (logits1, logits0)
+            self.assertLess((packed_logits[:, :first_len] - first_ref).abs().max().item(), 1e-5)
+            self.assertLess(
+                (packed_logits[:, first_len : first_len + second_len] - second_ref).abs().max().item(), 1e-5
+            )
 
     def test_gradients_flow_through_routing_and_backbone(self) -> None:
         torch.manual_seed(1)
@@ -271,6 +320,8 @@ class HNetExperimentTests(unittest.TestCase):
                         "max_benchmark_new_tokens": 8,
                         "humaneval_enabled": False,
                         "grad_clip_norm": 1.0,
+                        "pack": True,
+                        "pack_max_seq_len": 128,
                     },
                     "output": {"root": tmpdir, "run_name": "smoke"},
                     "logger": "tensorboard",

@@ -62,6 +62,8 @@ trainer:
   humaneval_batch_size: 16
   humaneval_strip_docstrings: true
   grad_clip_norm: 1.0
+  pack: true
+  pack_max_seq_len: 512
 output:
   root: outputs
   run_name: gemma4_dense__py_edu_15m

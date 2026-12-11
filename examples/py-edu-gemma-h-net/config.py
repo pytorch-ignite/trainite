@@ -98,6 +98,8 @@ class TrainerConfig(BaseModel):
     humaneval_strip_docstrings: bool = False
     humaneval_truncate_at_top_level: bool = False
     grad_clip_norm: float | None = Field(default=None, gt=0.0)
+    pack: bool = False
+    pack_max_seq_len: int | None = Field(default=None, gt=0)
 
 
 class ProjectConfig(BaseModel):
