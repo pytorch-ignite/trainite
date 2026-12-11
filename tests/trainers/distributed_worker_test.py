@@ -10,6 +10,7 @@ from trainite.config.base import (
     PreprocessorConfig,
     ProjectConfig,
     SplitConfig,
+    TransformConfig,
 )
 from trainite.config.loss import CausalLMLoss
 from trainite.config.trainers import DecoderTrainerConfig
@@ -26,15 +27,18 @@ def run() -> None:
         loss=CausalLMLoss(),
         data=DataConfigBase(
             train=SplitConfig(
-                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.SimpleDataset", size=8),
+                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.GenerativeDataset", size=8),
+                transform=TransformConfig(_target_="tests.trainers.decoder_trainer_test.DummyTransform"),
                 dataloader=DataLoaderConfig(batch_size=4, num_workers=0),
             ),
             val=SplitConfig(
-                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.SimpleDataset", size=4),
+                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.GenerativeDataset", size=4),
+                transform=TransformConfig(_target_="tests.trainers.decoder_trainer_test.DummyTransform"),
                 dataloader=DataLoaderConfig(batch_size=4, num_workers=0),
             ),
             test=SplitConfig(
-                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.SimpleDataset", size=4),
+                dataset=DatasetConfig(_target_="tests.trainers.decoder_trainer_test.GenerativeDataset", size=4),
+                transform=TransformConfig(_target_="tests.trainers.decoder_trainer_test.DummyTransform"),
                 dataloader=DataLoaderConfig(batch_size=4, num_workers=0),
             ),
         ),
