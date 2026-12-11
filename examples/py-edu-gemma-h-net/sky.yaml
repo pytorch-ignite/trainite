@@ -22,7 +22,7 @@ setup: |
   uv sync
 
 envs:
-  CONFIG: configs/moe.yaml
+  CONFIG: configs/hnet_1stage.yaml
 
 run: |
   uv run python main.py $CONFIG

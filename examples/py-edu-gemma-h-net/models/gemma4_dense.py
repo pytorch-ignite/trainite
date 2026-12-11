@@ -357,6 +357,62 @@ class Gemma4DenseBlock(nn.Module):
         return (residual + dense) * self.layer_scale
 
 
+def build_gemma4_layers(
+    hidden_size: int,
+    num_layers: int,
+    num_attention_heads: int,
+    num_key_value_heads: int,
+    dense_intermediate_size: int,
+    *,
+    head_dim: int | None = None,
+    rope_theta: float = 10_000.0,
+    rope_scaling_factor: float = 1.0,
+    rotary_fraction: float = 1.0,
+    attention_dropout: float = 0.0,
+    layer_types: tuple[str, ...] | None = None,
+    layer_pattern: str | None = None,
+    sliding_window: int | None = 512,
+    global_num_key_value_heads: int | None = None,
+    global_head_dim: int | None = None,
+    global_rope_theta: float | None = 1_000_000.0,
+    global_rope_scaling_factor: float | None = None,
+    global_rotary_fraction: float | None = 0.25,
+    global_key_equals_value: bool = True,
+) -> tuple[tuple[str, ...], nn.ModuleList]:
+    """Build resolved Gemma 4 Dense blocks from a sliding/global layer spec."""
+    resolved = resolve_layer_types(
+        num_layers,
+        layer_types=layer_types,
+        layer_pattern=layer_pattern,
+        sliding_window=sliding_window,
+    )
+    blocks = []
+    for layer_type in resolved:
+        is_global = layer_type == "global"
+        blocks.append(
+            Gemma4DenseBlock(
+                hidden_size,
+                num_attention_heads,
+                (global_num_key_value_heads or num_key_value_heads) if is_global else num_key_value_heads,
+                dense_intermediate_size,
+                head_dim=(global_head_dim or head_dim) if is_global else head_dim,
+                rope_theta=(global_rope_theta or rope_theta) if is_global else rope_theta,
+                rope_scaling_factor=(
+                    global_rope_scaling_factor
+                    if is_global and global_rope_scaling_factor is not None
+                    else rope_scaling_factor
+                ),
+                rotary_fraction=(
+                    global_rotary_fraction if is_global and global_rotary_fraction is not None else rotary_fraction
+                ),
+                attention_dropout=attention_dropout,
+                sliding_window=None if is_global else sliding_window,
+                key_equals_value=is_global and global_key_equals_value,
+            )
+        )
+    return resolved, nn.ModuleList(blocks)
+
+
 class Gemma4DenseModel(nn.Module):
     """Minimal trainable Gemma 4 Dense language model."""
 
@@ -388,13 +444,6 @@ class Gemma4DenseModel(nn.Module):
         final_logit_softcap: float | None = None,
     ) -> None:
         super().__init__()
-        self.layer_types = resolve_layer_types(
-            num_layers,
-            layer_types=layer_types,
-            layer_pattern=layer_pattern,
-            sliding_window=sliding_window,
-        )
-
         self.token_embedding = nn.Embedding(vocab_size, hidden_size, padding_idx=pad_token_id)
         # Gemma initializes embeddings with std=0.02.
         nn.init.normal_(self.token_embedding.weight, mean=0.0, std=0.02)
@@ -403,31 +452,27 @@ class Gemma4DenseModel(nn.Module):
         self.embedding_scale = hidden_size**0.5
         self.final_logit_softcap = final_logit_softcap
 
-        layers = []
-        for layer_type in self.layer_types:
-            is_global = layer_type == "global"
-            layers.append(
-                Gemma4DenseBlock(
-                    hidden_size,
-                    num_attention_heads,
-                    (global_num_key_value_heads or num_key_value_heads) if is_global else num_key_value_heads,
-                    dense_intermediate_size,
-                    head_dim=(global_head_dim or head_dim) if is_global else head_dim,
-                    rope_theta=(global_rope_theta or rope_theta) if is_global else rope_theta,
-                    rope_scaling_factor=(
-                        global_rope_scaling_factor
-                        if is_global and global_rope_scaling_factor is not None
-                        else rope_scaling_factor
-                    ),
-                    rotary_fraction=(
-                        global_rotary_fraction if is_global and global_rotary_fraction is not None else rotary_fraction
-                    ),
-                    attention_dropout=attention_dropout,
-                    sliding_window=None if is_global else sliding_window,
-                    key_equals_value=is_global and global_key_equals_value,
-                )
-            )
-        self.layers = nn.ModuleList(layers)
+        self.layer_types, self.layers = build_gemma4_layers(
+            hidden_size,
+            num_layers,
+            num_attention_heads,
+            num_key_value_heads,
+            dense_intermediate_size,
+            head_dim=head_dim,
+            rope_theta=rope_theta,
+            rope_scaling_factor=rope_scaling_factor,
+            rotary_fraction=rotary_fraction,
+            attention_dropout=attention_dropout,
+            layer_types=layer_types,
+            layer_pattern=layer_pattern,
+            sliding_window=sliding_window,
+            global_num_key_value_heads=global_num_key_value_heads,
+            global_head_dim=global_head_dim,
+            global_rope_theta=global_rope_theta,
+            global_rope_scaling_factor=global_rope_scaling_factor,
+            global_rotary_fraction=global_rotary_fraction,
+            global_key_equals_value=global_key_equals_value,
+        )
         self.final_norm = nn.RMSNorm(hidden_size, eps=1e-6)
         self.lm_head = None if tie_word_embeddings else nn.Linear(hidden_size, vocab_size, bias=False)
 
@@ -470,11 +515,17 @@ class CausalLMCollateFn:
                 padding_value=padding_value,
             ).flip(1)
 
-        return {
+        result = {
             "input_ids": left_pad([item.train_input_ids for item in batch], self.pad_token_id),
             "attention_mask": left_pad([item.attention_mask for item in batch], 0),
             "labels": left_pad([item.train_label_ids for item in batch], -100),
         }
+        if batch and hasattr(batch[0], "target"):
+            result["target_bytes"] = torch.tensor(
+                [len(item.target.encode("utf-8")) for item in batch],
+                dtype=torch.long,
+            )
+        return result
 
 
 class CausalLMCrossEntropyLoss(nn.CrossEntropyLoss):

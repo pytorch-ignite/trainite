@@ -2,6 +2,7 @@ import ast
 import html
 import json
 import logging
+import math
 import os
 import sys
 from collections.abc import Callable
@@ -9,6 +10,7 @@ from pathlib import Path
 
 from accelerate import Accelerator
 import torch
+import torch.nn.functional as F
 from ignite.engine import Engine, Events
 from ignite.handlers import DiskSaver
 from ignite.handlers.clearml_logger import ClearMLSaver
@@ -16,8 +18,6 @@ from ignite.handlers.logger_utils import setup_clearml_logging, setup_tb_logging
 from ignite.metrics import Accuracy, Loss, Metric, Perplexity, RunningAverage
 from ignite.utils import setup_logger
 from torch.utils.data import DataLoader
-
-from models.gemma4_moe import load_balancing_loss
 
 from config import (
     ProjectConfig,
@@ -66,6 +66,36 @@ def _flatten(output: dict[str, torch.Tensor], ignore_index: int = -100) -> tuple
     # logits that sum can overflow to inf even when the mean NLL is small.
     # Metrics are evaluation-only, so accumulate them in fp32.
     return logits[mask].float(), targets[mask]
+
+
+class BitsPerByte(Metric):
+    """Dataset-level bits per UTF-8 completion byte (NLL_nats / (bytes * ln 2))."""
+
+    def __init__(self, ignore_index: int = -100, device: str | torch.device = "cpu") -> None:
+        self.ignore_index = ignore_index
+        self._total_nll = 0.0
+        self._total_bytes = 0
+        super().__init__(output_transform=lambda output: (output, output.get("target_bytes")), device=device)
+
+    def reset(self) -> None:
+        self._total_nll = 0.0
+        self._total_bytes = 0
+
+    def update(self, output: tuple[dict[str, torch.Tensor], torch.Tensor | None]) -> None:
+        batch_output, target_bytes = output
+        logits, targets = _flatten(batch_output, ignore_index=self.ignore_index)
+        if targets.numel() == 0:
+            return
+        self._total_nll += float(F.cross_entropy(logits, targets, reduction="sum").item())
+        if target_bytes is not None:
+            self._total_bytes += int(target_bytes.sum().item())
+        else:
+            self._total_bytes += int(targets.numel())
+
+    def compute(self) -> float:
+        if self._total_bytes == 0:
+            return 0.0
+        return self._total_nll / (self._total_bytes * math.log(2.0))
 
 
 def _truncate_completion(text: str) -> str:
@@ -232,8 +262,8 @@ class Trainer:
         self.humaneval_truncate_at_top_level = self.trainer_config.humaneval_truncate_at_top_level
         self.criterion = instantiate(config.loss)
         self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
-        self.requires_router_info = getattr(self.criterion, "requires_router_info", False)
-        self.train_forward_kwargs = {"return_router_info": True} if self.requires_router_info else {}
+        self.requires_hnet_info = getattr(self.criterion, "requires_hnet_info", False)
+        self.train_forward_kwargs = {"return_routing_info": True} if self.requires_hnet_info else {}
 
         # Prepare components for distributed execution and mixed precision
         self.model, self.optimizer, self.train_loader, self.val_loader, self.test_loader = self.accelerator.prepare(
@@ -284,7 +314,7 @@ class Trainer:
             "evaluators": evaluators,
             "log_every_iters": self.trainer_config.log_every_steps,
             "trainer_metric_names": self.trainer_metric_names,
-            "evaluator_metric_names": ["loss", "token_accuracy", "perplexity"],
+            "evaluator_metric_names": ["loss", "bpb", "token_accuracy", "perplexity"],
         }
         self.exp_logger = None
         if self.accelerator.is_main_process:
@@ -385,16 +415,12 @@ class Trainer:
             "logits": logits.detach(),
             "targets": targets.detach(),
         }
-        if self.requires_router_info:
-            router_info = outputs[1].detach()
-            aux_loss = load_balancing_loss(router_info)
-            result["lm_loss"] = result["loss"] - self.criterion.aux_loss_coef * aux_loss
-            result["aux_loss"] = aux_loss
-            # Weight rank-local routing fractions by real tokens before combining ranks.
-            token_count = attention_mask.sum() if attention_mask is not None else inputs.new_tensor(inputs.numel())
-            assignments = self.accelerator.reduce(router_info[:, 1, :] * token_count, reduction="sum")
-            tokens = self.accelerator.reduce(token_count, reduction="sum")
-            result["expert_usage"] = assignments / tokens.clamp(min=1)
+        if self.requires_hnet_info:
+            routing_stats = outputs[1].detach()
+            ratio_loss = routing_stats[:, 0].mean()
+            result["lm_loss"] = result["loss"] - self.criterion.ratio_loss_coef * ratio_loss
+            result["ratio_loss"] = ratio_loss
+            result["hnet_stats"] = routing_stats
         return result
 
     @torch.no_grad()
@@ -417,6 +443,9 @@ class Trainer:
         attention_mask = batch.get("attention_mask")
         if attention_mask is not None:
             attention_mask = attention_mask.to(self.device)
+        target_bytes = batch.get("target_bytes")
+        if target_bytes is not None:
+            target_bytes = target_bytes.to(self.device)
         logits = self.model(inputs, attention_mask=attention_mask)
 
         # Pad across processes along sequence dimension (dim=1) if variable lengths exist across ranks
@@ -425,6 +454,9 @@ class Trainer:
             targets = self.accelerator.pad_across_processes(targets, dim=1, pad_index=self.ignore_index)
 
         # Gather across all ranks and drop duplicated padding samples on the last batch
+        if target_bytes is not None:
+            logits, targets, target_bytes = self.accelerator.gather_for_metrics((logits, targets, target_bytes))
+            return {"logits": logits, "targets": targets, "target_bytes": target_bytes}
         logits, targets = self.accelerator.gather_for_metrics((logits, targets))
         return {"logits": logits, "targets": targets}
 
@@ -447,26 +479,33 @@ class Trainer:
         self.val_evaluator.run(self.val_loader)
         val_metrics = self.val_evaluator.state.metrics
         self.logger.info(
-            "epoch=%s train_loss=%.4f train_token_acc=%.4f train_ppl=%.4f "
-            "val_loss=%.4f val_token_acc=%.4f val_ppl=%.4f",
+            "epoch=%s train_loss=%.4f train_bpb=%.4f train_token_acc=%.4f train_ppl=%.4f "
+            "val_loss=%.4f val_bpb=%.4f val_token_acc=%.4f val_ppl=%.4f",
             epoch,
             train_metrics["loss"],
+            train_metrics["bpb"],
             train_metrics["token_accuracy"],
             train_metrics["perplexity"],
             val_metrics["loss"],
+            val_metrics["bpb"],
             val_metrics["token_accuracy"],
             val_metrics["perplexity"],
         )
-        if self.requires_router_info:
-            for name in ("lm_loss", "aux_loss"):
+        if self.requires_hnet_info:
+            for name in ("lm_loss", "ratio_loss"):
                 self.logger.info("%s=%.4f", name, engine.state.metrics[name])
             model = self.accelerator.unwrap_model(self.model)
-            for layer, block in enumerate(model.layers):
-                shares = " ".join(
-                    f"{engine.state.metrics[f'router/layer_{layer}/expert_{expert}']:.3f}"
-                    for expert in range(block.moe.num_experts)
+            for stage in range(model.num_stages):
+                rate = engine.state.metrics[f"hnet/stage_{stage}/boundary_rate"]
+                prob = engine.state.metrics[f"hnet/stage_{stage}/mean_prob"]
+                compression = (1.0 / rate) if rate > 0 else 0.0
+                self.logger.info(
+                    "hnet/stage_%d boundary_rate=%.4f (%.2fx compression) mean_prob=%.4f",
+                    stage,
+                    rate,
+                    compression,
+                    prob,
                 )
-                self.logger.info("router/layer_%d=[%s]", layer, shares)
 
     def _generate_text(self, prompts: list[torch.Tensor], max_new_tokens: int) -> list[str]:
         """Greedily complete left-padded prompts and decode only the new tokens."""
@@ -695,8 +734,9 @@ class Trainer:
         self.test_evaluator.run(loader)
         metrics = self.test_evaluator.state.metrics
         self.logger.info(
-            "Test results: loss=%.4f token_acc=%.4f perplexity=%.4f",
+            "Test results: loss=%.4f bpb=%.4f token_acc=%.4f perplexity=%.4f",
             metrics["loss"],
+            metrics["bpb"],
             metrics["token_accuracy"],
             metrics["perplexity"],
         )
@@ -725,25 +765,25 @@ class Trainer:
         # Running average loss tracked per training iteration (logged in console)
         RunningAverage(output_transform=lambda output: output["loss"]).attach(self.trainer, "batch_loss")
         self.trainer_metric_names = ["batch_loss"]
-        if self.requires_router_info:
-            for name in ("lm_loss", "aux_loss"):
+        if self.requires_hnet_info:
+            for name in ("lm_loss", "ratio_loss"):
                 RunningAverage(output_transform=lambda output, key=name: output[key]).attach(self.trainer, name)
                 self.trainer_metric_names.append(name)
             model = self.accelerator.unwrap_model(self.model)
-            for layer, block in enumerate(model.layers):
-                for expert in range(block.moe.num_experts):
-                    name = f"router/layer_{layer}/expert_{expert}"
-                    RunningAverage(
-                        output_transform=lambda output, i=layer, j=expert: output["expert_usage"][i, j]
-                    ).attach(self.trainer, name)
+            for stage in range(model.num_stages):
+                for col, metric_suffix in ((1, "boundary_rate"), (2, "mean_prob")):
+                    name = f"hnet/stage_{stage}/{metric_suffix}"
+                    RunningAverage(output_transform=lambda output, s=stage, c=col: output["hnet_stats"][s, c]).attach(
+                        self.trainer, name
+                    )
                     self.trainer_metric_names.append(name)
 
         # Shared transform: flatten and filter out ignored positions for both metrics
         def transform_fn(output):
             return _flatten(output, ignore_index=self.ignore_index)
 
-        # Evaluate language modeling with cross-entropy; router balancing is a training regularizer.
-        eval_criterion = self.criterion.cross_entropy if self.requires_router_info else self.criterion
+        # Evaluate language modeling with cross-entropy; chunking ratio loss is a training regularizer.
+        eval_criterion = self.criterion.cross_entropy if self.requires_hnet_info else self.criterion
         metrics = {}
         for prefix, evaluator in [
             ("train", self.train_evaluator),
@@ -751,14 +791,17 @@ class Trainer:
             ("test", self.test_evaluator),
         ]:
             loss = Loss(eval_criterion, output_transform=transform_fn, device=self.device)
+            bpb = BitsPerByte(ignore_index=self.ignore_index, device=self.device)
             token_acc = Accuracy(output_transform=transform_fn, device=self.device)
 
             loss.attach(evaluator, "loss")
+            bpb.attach(evaluator, "bpb")
             token_acc.attach(evaluator, "token_accuracy")
             perplexity = Perplexity(output_transform=transform_fn, device=self.device, ignore_index=self.ignore_index)
             perplexity.attach(evaluator, "perplexity")
 
             metrics[f"{prefix}_loss"] = loss
+            metrics[f"{prefix}_bpb"] = bpb
             metrics[f"{prefix}_token_accuracy"] = token_acc
             metrics[f"{prefix}_perplexity"] = perplexity
 

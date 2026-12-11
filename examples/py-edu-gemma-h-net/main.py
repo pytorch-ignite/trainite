@@ -7,7 +7,7 @@ from trainer import Trainer, ProjectConfig
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("config", nargs="?", default="configs/moe.yaml")
+    parser.add_argument("config", nargs="?", default="configs/hnet_1stage.yaml")
     args = parser.parse_args()
 
     configs = load_grid_configs(Path(args.config), ProjectConfig)
