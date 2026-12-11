@@ -21,8 +21,6 @@ class ComponentSpec(BaseModel):
 
 
 class ModelSpec(ComponentSpec):
-    builder_symbol: str
-    collate_fn_target: str | None = None
     loss_config_cls_path: str | None = None
 
     @property
@@ -40,34 +38,34 @@ class DatasetSpec(ComponentSpec):
         return get_target(self.dataset_config_cls_path)
 
 
+class TrainerSpec(ComponentSpec):
+    loss_config_cls_path: str | None = None
+
+    @property
+    def loss_config_cls(self) -> Any | None:
+        return get_target(self.loss_config_cls_path) if self.loss_config_cls_path else None
+
+
 MODEL_SPECS = {
     "basic-transformer": ModelSpec(
         name="basic_transformer",
         implementation_path=Path("trainite/models/basic_transformer.py"),
         config_cls_path="trainite.config.models.BasicTransformerModelConfig",
         implementation_symbol="BasicTransformerModel",
-        builder_symbol="BasicTransformerModel",
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
         readme_template_path=Path("trainite/templates/components/models/basic_transformer.md"),
-        loss_config_cls_path="trainite.config.loss.BasicTransformerLoss",
     ),
     "rope-transformer": ModelSpec(
         name="rope_transformer",
         implementation_path=Path("trainite/models/rope_transformer.py"),
         config_cls_path="trainite.config.models.RoPETransformerModelConfig",
         implementation_symbol="RoPETransformerModel",
-        builder_symbol="RoPETransformerModel",
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
         readme_template_path=Path("trainite/templates/components/models/rope_transformer.md"),
-        loss_config_cls_path="trainite.config.loss.RoPETransformerLoss",
     ),
     "gemma4-moe": ModelSpec(
         name="gemma4_moe",
         implementation_path=Path("trainite/models/gemma4_moe.py"),
         config_cls_path="trainite.config.models.Gemma4MoEModelConfig",
         implementation_symbol="Gemma4MoEModel",
-        builder_symbol="Gemma4MoEModel",
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
         readme_template_path=Path("trainite/templates/components/models/gemma4_moe.md"),
         loss_config_cls_path="trainite.config.loss.Gemma4MoELoss",
     ),
@@ -76,10 +74,7 @@ MODEL_SPECS = {
         implementation_path=Path("trainite/models/gemma4_dense.py"),
         config_cls_path="trainite.config.models.Gemma4DenseModelConfig",
         implementation_symbol="Gemma4DenseModel",
-        builder_symbol="Gemma4DenseModel",
-        collate_fn_target="trainite.shared.utils.CausalLMCollateFn",
         readme_template_path=Path("trainite/templates/components/models/gemma4_dense.md"),
-        loss_config_cls_path="trainite.config.loss.Gemma4DenseLoss",
     ),
 }
 
@@ -161,12 +156,13 @@ DATASET_SPECS = {
 }
 
 TRAINER_SPECS = {
-    "decoder-trainer": ComponentSpec(
+    "decoder-trainer": TrainerSpec(
         name="decoder_trainer",
         implementation_path=Path("trainite/trainers/decoder_trainer.py"),
-        config_cls_path="trainite.config.trainers.TrainerConfig",
+        config_cls_path="trainite.config.trainers.DecoderTrainerConfig",
         implementation_symbol="Trainer",
         readme_template_path=Path("trainite/templates/components/trainers/decoder_trainer.md"),
+        loss_config_cls_path="trainite.config.loss.CausalLMLoss",
     ),
 }
 

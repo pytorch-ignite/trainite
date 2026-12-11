@@ -381,15 +381,13 @@ def run_interactive_mode() -> None:
 
 
 def _update_targets(config: Any, rewrites: Sequence[tuple[str, str]]) -> None:
-    """Rewrite ``_target_`` and ``collate_fn_target`` import paths to point at the generated project's modules."""
+    """Rewrite ``_target_`` import paths to point at the generated project's modules."""
     if isinstance(config, BaseModel):
-        for attr in ("target", "collate_fn_target"):
-            val = getattr(config, attr, None)
-            if isinstance(val, str):
-                for old_module, new_module in rewrites:
-                    if val.startswith(old_module + "."):
-                        setattr(config, attr, new_module + val[len(old_module) :])
-                        break
+        if isinstance(val := getattr(config, "target", None), str):
+            for old_module, new_module in rewrites:
+                if val.startswith(old_module + "."):
+                    setattr(config, "target", new_module + val[len(old_module) :])
+                    break
         for field in type(config).model_fields:
             if (val := getattr(config, field)) is not None:
                 _update_targets(val, rewrites)
@@ -490,10 +488,11 @@ def init_project(config: Init) -> None:
     )
 
     # Instantiate configs from specs (primary model is used for default config.yaml)
-    model_component = primary_model_spec.config_cls(collate_fn_target=primary_model_spec.collate_fn_target)
+    model_component = primary_model_spec.config_cls()
     data_config = dataset_spec.config_cls()
     trainer_component = trainer_spec.config_cls()
-    loss_component = primary_model_spec.loss_config_cls() if primary_model_spec.loss_config_cls else None
+    loss_cls = primary_model_spec.loss_config_cls or trainer_spec.loss_config_cls
+    loss_component = loss_cls()
 
     preprocessor_component = preprocessor_spec.config_cls() if preprocessor_spec else None
 
@@ -501,12 +500,11 @@ def init_project(config: Init) -> None:
         project_name=resolved_project_dir.name,
         preprocessor=preprocessor_component,
         model=model_component,
+        loss=loss_component,
         data=data_config,
         trainer=trainer_component,
         output=output_config,
     )
-    if loss_component is not None:
-        starter_config.loss = loss_component
 
     # Update targets to point to the local project structure
     _update_targets(starter_config, rewrites)

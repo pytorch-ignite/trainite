@@ -7,7 +7,8 @@ import sys
 import pytest
 import torch
 from torch.utils.data import DataLoader
-from trainite.config.registry import DATASET_SPECS, MODEL_SPECS
+from trainite.config.trainers import CausalLMCollateFnConfig
+from trainite.config.registry import DATASET_SPECS
 from trainite.datasets.string_reverse import (
     CHARSET_PRESETS,
     PromptCompletionTransform,
@@ -120,8 +121,7 @@ def test_config_build_string_reverse_dataset():
     dataset = build_dataset(dataset_conf.dataset, dataset_conf.transform, tokenizer)
     assert isinstance(dataset, TransformedDataset)
 
-    model_spec = MODEL_SPECS["rope-transformer"]
-    collate_fn_obj = get_target(model_spec.collate_fn_target)(tokenizer=tokenizer)
+    collate_fn_obj = get_target(CausalLMCollateFnConfig().target)(tokenizer=tokenizer)
 
     dataloader_conf = dataset_conf.dataloader
     dataloader_kwargs = dataloader_conf.model_dump(exclude={"collate_fn"})
