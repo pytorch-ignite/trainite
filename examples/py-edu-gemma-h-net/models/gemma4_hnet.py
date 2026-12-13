@@ -3,6 +3,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from models.gemma4_dense import build_gemma4_layers, doc_mask_from_positions
 
@@ -78,7 +79,7 @@ class _Mamba2Layer(nn.Module):
             expand=expand,
             n_groups=stage_cfg.get("mamba_n_groups", 1),
             conv_kernel=stage_cfg.get("mamba_conv_kernel", 4),
-            chunk_size=stage_cfg.get("mamba_chunk_size", 64),
+            chunk_size=stage_cfg.get("mamba_chunk_size", 32),
             use_conv_bias=False,
             residual_in_fp32=False,
         )
@@ -86,15 +87,11 @@ class _Mamba2Layer(nn.Module):
         # Mamba2Block constructs Mamba2Mixer with initialize_mixer_weights=False, leaving A_log/D/dt_bias uninitialized.
         self.block.mixer.init_mamba2_weights()
 
-    def forward(
+    def _forward_impl(
         self,
         hidden_states: torch.Tensor,
-        position_ids: torch.Tensor | None = None,
-        attention_mask: torch.Tensor | None = None,
-        doc_mask: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None,
     ) -> torch.Tensor:
-        if doc_mask is not None:
-            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
         from transformers.models.mamba2.modeling_mamba2 import apply_mask_to_padding_states
 
         bsz, seq_len, _ = hidden_states.shape
@@ -132,6 +129,20 @@ class _Mamba2Layer(nn.Module):
         )
         gated = mixer.norm(scan_out.reshape(bsz, seq_len, -1), gate)
         return (hidden_states + mixer.out_proj(gated.to(dtype))).to(dtype)
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if doc_mask is not None:
+            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
+        if self.training and torch.is_grad_enabled():
+            # Recompute scan intermediates in backward to keep VRAM O(L*d) without fused CUDA kernels.
+            return checkpoint(self._forward_impl, hidden_states, attention_mask, use_reentrant=False)
+        return self._forward_impl(hidden_states, attention_mask)
 
 
 def _build_stage_blocks(

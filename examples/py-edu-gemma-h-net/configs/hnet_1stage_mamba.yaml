@@ -15,7 +15,7 @@ model:
       mamba_state_size: 64
       mamba_n_groups: 1
       mamba_conv_kernel: 4
-      mamba_chunk_size: 64
+      mamba_chunk_size: 32
       target_compression: 4.0
   main_hidden_size: 256
   main_num_layers: 8
