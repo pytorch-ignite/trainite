@@ -19,14 +19,14 @@ only the 8,192-vocab BPE tokenizer for raw UTF-8 bytes (`vocab_size=258`) plus l
 
 ## Experiment arms
 
-| | `configs/dense.yaml` (baseline) | `configs/hnet_1stage.yaml` | `configs/hnet_2stage.yaml` |
+| | `configs/dense.yaml` (baseline) | `configs/hnet_1stage.yaml` | `configs/hnet_1stage_mamba.yaml` | `configs/hnet_2stage.yaml` |
 |---|---|---|---|
-| model | `Gemma4DenseModel` | `Gemma4HNetModel` (1-stage) | `Gemma4HNetModel` (2-stage) |
-| preprocessor | `python_bpe` (vocab 8,193) | `utf8_bytes` (vocab 258) | `utf8_bytes` (vocab 258) |
-| max sequence length | 512 tokens | 2,048 UTF-8 bytes | 2,048 UTF-8 bytes |
-| hierarchy | 8 layers (`d=256`, `ffn=1536`) | enc 2 + main 8 (`N=4`) + dec 2 | stage0 (`d=192`, `N=4`) -> stage1 (`d=256`, `N=2`) -> main 6 |
-| loss | `CausalLMCrossEntropyLoss` | `Gemma4HNetCausalLMLoss` (`ratio_loss_coef=0.03`) | `Gemma4HNetCausalLMLoss` (`ratio_loss_coef=0.03`) |
-| parameters, total | 13,051,400 | ~13.04M | ~13.06M |
+| model | `Gemma4DenseModel` | `Gemma4HNetModel` (1-stage) | `Gemma4HNetModel` (1-stage, Mamba-2 outer) | `Gemma4HNetModel` (2-stage) |
+| preprocessor | `python_bpe` (vocab 8,193) | `utf8_bytes` (vocab 258) | `utf8_bytes` (vocab 258) | `utf8_bytes` (vocab 258) |
+| max sequence length | 512 tokens | 2,048 UTF-8 bytes | 2,048 UTF-8 bytes | 2,048 UTF-8 bytes |
+| hierarchy | 8 layers (`d=256`, `ffn=1536`) | enc 2 + main 8 (`N=4`) + dec 2 | Mamba-2 enc 2 + Gemma4 main 8 (`N=4`) + Mamba-2 dec 2 | stage0 (`d=192`, `N=4`) -> stage1 (`d=256`, `N=2`) -> main 6 |
+| loss | `CausalLMCrossEntropyLoss` | `Gemma4HNetCausalLMLoss` (`ratio_loss_coef=0.03`) | `Gemma4HNetCausalLMLoss` (`ratio_loss_coef=0.03`) | `Gemma4HNetCausalLMLoss` (`ratio_loss_coef=0.03`) |
+| parameters, total | 13,051,400 | ~13.14M | ~13.06M | ~13.06M |
 
 ## Comparing BPE and byte models fairly
 
@@ -48,8 +48,10 @@ From this directory:
 uv sync
 uv run python main.py configs/dense.yaml
 uv run python main.py configs/hnet_1stage.yaml
+uv run python main.py configs/hnet_1stage_mamba.yaml
 uv run python main.py configs/hnet_2stage.yaml
 ```
+*(Optional on CUDA GPUs: installing `causal-conv1d` and `mamba-ssm` makes `transformers`' `Mamba2Block` use fused CUDA kernels automatically instead of its PyTorch fallback.)*
 
 For local TensorBoard instead of ClearML, set `logger: tensorboard` in the config and run:
 

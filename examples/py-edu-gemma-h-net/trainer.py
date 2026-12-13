@@ -240,6 +240,10 @@ class Trainer:
         self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
         self.requires_hnet_info = getattr(self.criterion, "requires_hnet_info", False)
         self.train_forward_kwargs = {"return_routing_info": True} if self.requires_hnet_info else {}
+        if self.trainer_config.pack and any(
+            s.get("block_type") == "mamba2" for s in getattr(config.model, "stages", None) or []
+        ):
+            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
 
         # Build train/val/test DataLoaders from the data config
         train_loader, train_eval_loader, val_loader, test_loader = build_dataloaders(
@@ -635,7 +639,7 @@ class Trainer:
         """Generate, score and log one HumanEval+ mini pass under ``tag``."""
         from evalplus.evaluate import evaluate  # pyrefly: ignore[missing-import]
 
-        dataset_config = getattr(self.config.data, "dataset", None)
+        dataset_config = getattr(self.config.data, "dataset", None) or self.config.data.train.dataset
         max_length = getattr(dataset_config, "max_length", 512)
 
         items = list(problems.items())
@@ -934,7 +938,8 @@ class Trainer:
         generated = input_ids.clone()
 
         for _ in range(max_new_tokens):
-            logits = unwrapped_model(generated, attention_mask=attention_mask)
+            with self.accelerator.autocast():
+                logits = unwrapped_model(generated, attention_mask=attention_mask)
             # Take the logits at the last position — this is the prediction for the next token
             next_token_logits = logits[:, -1, :]
             # Greedy decoding: pick the highest-probability token at each step
@@ -956,16 +961,17 @@ class Trainer:
             # Once a sequence has emitted EOS we keep re-emitting it (above) and
             # mask the appended token out of attention, so a finished sequence
             # stays frozen while the rest of the batch keeps generating.
-            already_ended = generated[:, -2:-1].eq(eos_id)
-            next_mask = torch.where(
-                already_ended,
-                torch.tensor(0, dtype=attention_mask.dtype, device=device),
-                next_mask,
-            )
+            if eos_id is not None:
+                already_ended = generated[:, -2:-1].eq(eos_id)
+                next_mask = torch.where(
+                    already_ended,
+                    torch.tensor(0, dtype=attention_mask.dtype, device=device),
+                    next_mask,
+                )
             attention_mask = torch.cat([attention_mask, next_mask], dim=-1)
 
             # Stop early if every sequence in the batch has produced EOS
-            if generated[:, -1].eq(eos_id).all():
+            if eos_id is not None and generated[:, -1].eq(eos_id).all():
                 break
 
         return generated

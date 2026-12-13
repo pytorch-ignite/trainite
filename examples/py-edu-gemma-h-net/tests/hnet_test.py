@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,23 +20,31 @@ class _NoopAccel:
     def unwrap_model(self, m):
         return m
 
+    def autocast(self):
+        return nullcontext()
+
 
 class HNetExperimentTests(unittest.TestCase):
-    def _small_hnet(self, num_stages: int = 1) -> Gemma4HNetModel:
-        stages = [
-            {
-                "hidden_size": 32,
-                "encoder_layers": 1,
-                "decoder_layers": 1,
+    def _small_hnet(self, num_stages: int = 1, block_type: str = "gemma4") -> Gemma4HNetModel:
+        stage0: dict[str, object] = {
+            "block_type": block_type,
+            "hidden_size": 32,
+            "encoder_layers": 1,
+            "decoder_layers": 1,
+            "target_compression": 4.0,
+        }
+        if block_type == "mamba2":
+            stage0 |= {"head_dim": 16, "mamba_expand": 2, "mamba_state_size": 16, "mamba_chunk_size": 16}
+        else:
+            stage0 |= {
                 "num_attention_heads": 2,
                 "num_key_value_heads": 1,
                 "dense_intermediate_size": 64,
                 "head_dim": 16,
                 "layer_pattern": "s",
                 "sliding_window": 16,
-                "target_compression": 4.0,
             }
-        ]
+        stages = [stage0]
         if num_stages == 2:
             stages.append(
                 {
@@ -87,6 +96,7 @@ class HNetExperimentTests(unittest.TestCase):
         for name, vocab_size, pad_id in (
             ("dense.yaml", 8193, 8192),
             ("hnet_1stage.yaml", 258, 257),
+            ("hnet_1stage_mamba.yaml", 258, 257),
             ("hnet_2stage.yaml", 258, 257),
         ):
             configs = load_grid_configs(root / "configs" / name, ProjectConfig)
@@ -99,8 +109,8 @@ class HNetExperimentTests(unittest.TestCase):
 
     def test_causality_and_left_padding_invariance(self) -> None:
         torch.manual_seed(0)
-        for num_stages in (1, 2):
-            model = self._small_hnet(num_stages=num_stages)
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+            model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             model.eval()
 
             seq_a = torch.randint(0, 256, (1, 20))
@@ -167,10 +177,36 @@ class HNetExperimentTests(unittest.TestCase):
                 (packed_logits[:, first_len : first_len + second_len] - second_ref).abs().max().item(), 1e-5
             )
 
+        with self.assertRaises(ValueError):
+            self._small_hnet(num_stages=1, block_type="mamba2")(
+                packed["input_ids"],
+                attention_mask=packed["attention_mask"],
+                position_ids=packed["position_ids"],
+            )
+
+    def test_mamba2_weights_initialized_and_zero_pad_safe(self) -> None:
+        model = self._small_hnet(num_stages=1, block_type="mamba2")
+        mixer = model.hnet.encoder[0].block.mixer
+        self.assertIsNone(mixer.conv1d.bias)
+        self.assertTrue(torch.equal(mixer.D, torch.ones_like(mixer.D)))
+        expected_a = torch.log(torch.arange(1, mixer.num_heads + 1, dtype=torch.float32))
+        self.assertTrue(torch.allclose(mixer.A_log, expected_a))
+        dt = torch.nn.functional.softplus(mixer.dt_bias)
+        self.assertTrue(((dt >= 0.001) & (dt <= 0.1 + 1e-6)).all().item())
+
+        # Training mode must keep left-padding states strictly zero before the first real token.
+        model.train()
+        padded = torch.full((1, 8), 257, dtype=torch.long)
+        padded[:, 4:] = 65
+        mask = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
+        x = model.token_embedding(padded) * model.embedding_scale
+        out = model.hnet.encoder[0](x, attention_mask=mask)
+        self.assertEqual(out[:, :4].abs().max().item(), 0.0)
+
     def test_gradients_flow_through_routing_and_backbone(self) -> None:
         torch.manual_seed(1)
-        for num_stages in (1, 2):
-            model = self._small_hnet(num_stages=num_stages)
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+            model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             criterion = Gemma4HNetCausalLMLoss(ratio_loss_coef=0.03)
             model.train()
 
@@ -220,12 +256,12 @@ class HNetExperimentTests(unittest.TestCase):
         batch = collate(items)
         self.assertEqual(batch["target_bytes"].tolist(), [len(it.target.encode("utf-8")) for it in items])
 
-        for num_stages in (1, 2):
-            model = self._small_hnet(num_stages=num_stages)
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+            model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             criterion = Gemma4HNetCausalLMLoss(ratio_loss_coef=0.03)
             optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3)
             model.train()
-            for _ in range(150):
+            for _ in range(250):
                 optimizer.zero_grad()
                 out = model(batch["input_ids"], attention_mask=batch["attention_mask"], return_routing_info=True)
                 loss = criterion(out, batch["labels"])

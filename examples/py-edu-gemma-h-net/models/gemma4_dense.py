@@ -363,9 +363,17 @@ class Gemma4DenseBlock(nn.Module):
         return (residual + dense) * self.layer_scale
 
 
-def doc_mask_from_positions(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+def doc_mask_from_positions(
+    position_ids: torch.Tensor,
+    attention_mask: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Return per-position document IDs and attention isolation mask when sequences are packed."""
-    doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+    diff_reset = torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1
+    if attention_mask is not None:
+        mask = attention_mask.bool()
+        prev_mask = F.pad(mask[:, :-1], (1, 0), value=False)
+        diff_reset = diff_reset & mask & prev_mask
+    doc_ids = diff_reset.cumsum(-1)
     doc_mask = (doc_ids[:, :, None] == doc_ids[:, None, :]) if (doc_ids[:, -1] > 0).any().item() else None
     return doc_ids, doc_mask
 
@@ -497,7 +505,7 @@ class Gemma4DenseModel(nn.Module):
     ) -> torch.Tensor:
         doc_mask: torch.Tensor | None = None
         if position_ids is not None:
-            _, doc_mask = doc_mask_from_positions(position_ids)
+            _, doc_mask = doc_mask_from_positions(position_ids, attention_mask)
         elif attention_mask is not None and attention_mask.ndim == 2:
             position_ids = (attention_mask.cumsum(dim=-1) - 1).clamp(min=0)
 

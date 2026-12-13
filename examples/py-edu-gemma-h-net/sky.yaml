@@ -22,7 +22,7 @@ setup: |
   uv sync
 
 envs:
-  CONFIG: configs/hnet_1stage.yaml
+  CONFIG: configs/hnet_1stage_mamba.yaml
 
 run: |
   uv run python main.py $CONFIG

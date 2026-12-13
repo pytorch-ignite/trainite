@@ -7,6 +7,76 @@ from torch import nn
 from models.gemma4_dense import build_gemma4_layers, doc_mask_from_positions
 
 
+class _Mamba2Layer(nn.Module):
+    """Adapter exposing transformers' Mamba2Block with Gemma4DenseBlock's forward signature."""
+
+    def __init__(self, hidden_size: int, stage_cfg: dict[str, Any], layer_idx: int) -> None:
+        super().__init__()
+        from transformers.models.mamba2.configuration_mamba2 import Mamba2Config
+        from transformers.models.mamba2.modeling_mamba2 import Mamba2Block
+
+        expand = stage_cfg.get("mamba_expand", 2)
+        head_dim = stage_cfg.get("head_dim", 64)
+        inner_dim = expand * hidden_size
+        if inner_dim % head_dim != 0:
+            raise ValueError(f"Mamba2 expand * hidden_size ({inner_dim}) must be divisible by head_dim ({head_dim})")
+        cfg = Mamba2Config(
+            hidden_size=hidden_size,
+            state_size=stage_cfg.get("mamba_state_size", 64),
+            num_heads=inner_dim // head_dim,
+            head_dim=head_dim,
+            expand=expand,
+            n_groups=stage_cfg.get("mamba_n_groups", 1),
+            conv_kernel=stage_cfg.get("mamba_conv_kernel", 4),
+            chunk_size=stage_cfg.get("mamba_chunk_size", 64),
+            use_conv_bias=False,
+            residual_in_fp32=False,
+        )
+        self.block = Mamba2Block(cfg, layer_idx=layer_idx)
+        # Mamba2Block constructs Mamba2Mixer with initialize_mixer_weights=False, leaving A_log/D/dt_bias uninitialized.
+        self.block.mixer.init_mamba2_weights()
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        doc_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if doc_mask is not None:
+            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
+        return self.block(hidden_states, attention_mask=attention_mask).to(hidden_states.dtype)
+
+
+def _build_stage_blocks(
+    stage_cfg: dict[str, Any],
+    hidden_size: int,
+    num_layers: int,
+    default_heads: int,
+    default_kv_heads: int,
+    gemma_kwargs: dict[str, Any],
+) -> nn.ModuleList:
+    block_type = stage_cfg.get("block_type", "gemma4")
+    if block_type == "mamba2":
+        return nn.ModuleList(_Mamba2Layer(hidden_size, stage_cfg, layer_idx=i) for i in range(num_layers))
+    if block_type != "gemma4":
+        raise ValueError(f"Unknown stage block_type: {block_type!r}")
+    n_heads = stage_cfg.get("num_attention_heads", default_heads)
+    n_kv_heads = stage_cfg.get("num_key_value_heads", default_kv_heads)
+    _, blocks = build_gemma4_layers(
+        hidden_size,
+        num_layers,
+        n_heads,
+        n_kv_heads,
+        stage_cfg.get("dense_intermediate_size", 768),
+        head_dim=stage_cfg.get("head_dim", hidden_size // n_heads),
+        layer_pattern=stage_cfg.get("layer_pattern", "s"),
+        sliding_window=stage_cfg.get("sliding_window", 128),
+        **gemma_kwargs,
+    )
+    return blocks
+
+
 class RoutingModule(nn.Module):
     """Causal cosine-similarity boundary predictor (H-Net Eq. 2 & 3, arXiv:2507.07955)."""
 
@@ -131,7 +201,7 @@ class HNetStage(nn.Module):
         attention_mask: torch.Tensor,
         position_ids: torch.Tensor,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
-        doc_ids, doc_mask = doc_mask_from_positions(position_ids)
+        doc_ids, doc_mask = doc_mask_from_positions(position_ids, attention_mask)
         x = hidden_states
         for layer in self.encoder:
             x = layer(x, position_ids, attention_mask, doc_mask=doc_mask)
@@ -241,26 +311,21 @@ class Gemma4HNetModel(nn.Module):
         network: nn.Module = inner_network
         for stage_cfg in reversed(stages):
             stage_dim = stage_cfg.get("hidden_size", hidden_size)
-            n_heads = stage_cfg.get("num_attention_heads", main_num_attention_heads)
-            n_kv_heads = stage_cfg.get("num_key_value_heads", main_num_key_value_heads)
-            ffn_dim = stage_cfg.get("dense_intermediate_size", 768)
-            block_args = (
+            enc_blocks = _build_stage_blocks(
+                stage_cfg,
                 stage_dim,
-                n_heads,
-                n_kv_heads,
-                ffn_dim,
+                stage_cfg.get("encoder_layers", 2),
+                main_num_attention_heads,
+                main_num_key_value_heads,
+                gemma_kwargs,
             )
-            block_kw = {
-                "head_dim": stage_cfg.get("head_dim", stage_dim // n_heads),
-                "layer_pattern": stage_cfg.get("layer_pattern", "s"),
-                "sliding_window": stage_cfg.get("sliding_window", 128),
-                **gemma_kwargs,
-            }
-            _, enc_blocks = build_gemma4_layers(
-                block_args[0], stage_cfg.get("encoder_layers", 2), *block_args[1:], **block_kw
-            )
-            _, dec_blocks = build_gemma4_layers(
-                block_args[0], stage_cfg.get("decoder_layers", 2), *block_args[1:], **block_kw
+            dec_blocks = _build_stage_blocks(
+                stage_cfg,
+                stage_dim,
+                stage_cfg.get("decoder_layers", 2),
+                main_num_attention_heads,
+                main_num_key_value_heads,
+                gemma_kwargs,
             )
             network = HNetStage(
                 hidden_size=stage_dim,
