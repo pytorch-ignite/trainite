@@ -1,0 +1,73 @@
+project_name: arithmetic_addition
+preprocessor:
+  _target_: preprocessors.char_tokenizer.CharTokenizer
+  charset: '0123456789+'
+model:
+  _target_: models.rope_transformer.RoPETransformerModel
+  hidden_size: 128
+  num_layers: 4
+  num_heads: 4
+  feedforward_dim: 256
+  dropout: 0.0
+  max_seq_len: 128
+optimizer:
+  _target_: torch.optim.AdamW
+  lr: 0.001
+loss:
+  _target_: trainer.CausalLMCrossEntropyLoss
+  ignore_index: -100
+data:
+  dataset:
+    _target_: dataset_impl.arithmetic_addition.ArithmeticAdditionDataset
+    size: 50000
+    min_digits: 2
+    max_digits: 6
+    seed: 42
+    reverse_digits: true
+    pad_to_width: false
+    allow_duplicates: false
+  transform:
+    _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
+    ignore_index: -100
+  dataloader:
+    batch_size: 128
+    shuffle: true
+    num_workers: 2
+  val_ratio: 0.1
+  test:
+    dataset:
+      _target_: dataset_impl.arithmetic_addition.ArithmeticAdditionDataset
+      size: 1000
+      min_digits: 7
+      max_digits: 10
+      seed: 200
+      reverse_digits: true
+      pad_to_width: false
+      allow_duplicates: false
+    transform:
+      _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
+      ignore_index: -100
+    dataloader:
+      batch_size: 32
+      shuffle: false
+      num_workers: 2
+trainer:
+  epochs: 30
+  precision: bf16
+  log_every_steps: 50
+  early_stopping_patience: null
+  grad_clip_norm: 1.0
+  collate_fn:
+    _target_: trainer.CausalLMCollateFn
+    pack: false
+    max_seq_len: null
+  inference_every_epochs: 10
+  inference_num_samples: 5
+  max_inference_new_tokens: 16
+  inference_temperature: null
+output:
+  root: outputs
+  run_name: rope_lsd
+logger: tensorboard
+seed: 42
+device: null
