@@ -1,4 +1,3 @@
-from importlib.util import find_spec
 from typing import Any
 
 import torch
@@ -6,8 +5,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from models.gemma4_dense import build_gemma4_layers, doc_mask_from_positions
-
-_HAS_MAMBA_KERNELS = find_spec("mamba_ssm") is not None and find_spec("causal_conv1d") is not None
 
 
 def _fast_mamba2_chunk_scan(
@@ -60,54 +57,8 @@ def _fast_mamba2_chunk_scan(
     return out[:, :seq_len] if pad_size > 0 else out
 
 
-def _mamba2_block_torch(
-    block: nn.Module,
-    hidden_states: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-) -> torch.Tensor:
-    from transformers.models.mamba2.modeling_mamba2 import apply_mask_to_padding_states
-
-    bsz, seq_len, _ = hidden_states.shape
-    dtype = hidden_states.dtype
-    mixer: Any = block.mixer
-    norm: Any = block.norm
-    normed = norm(hidden_states.to(dtype=norm.weight.dtype))
-    normed = apply_mask_to_padding_states(normed, attention_mask)
-    projected = mixer.in_proj(normed)
-    gate, x_bc, dt = projected.split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
-
-    x_bc = F.silu(
-        F.conv1d(
-            x_bc.transpose(1, 2),
-            mixer.conv1d.weight,
-            mixer.conv1d.bias,
-            padding=mixer.conv_kernel_size - 1,
-            groups=mixer.conv_dim,
-        )[:, :, :seq_len]
-    )
-    x_bc = apply_mask_to_padding_states(x_bc.transpose(1, 2), attention_mask)
-    x, B, C = torch.split(
-        x_bc,
-        [mixer.intermediate_size, mixer.n_groups * mixer.ssm_state_size, mixer.n_groups * mixer.ssm_state_size],
-        dim=-1,
-    )
-    scan_out = _fast_mamba2_chunk_scan(
-        x.view(bsz, seq_len, mixer.num_heads, mixer.head_dim),
-        dt,
-        -torch.exp(mixer.A_log.float()),
-        B.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
-        C.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
-        chunk_size=mixer.chunk_size,
-        D=mixer.D,
-        dt_bias=mixer.dt_bias,
-        dt_limit=mixer.time_step_limit,
-    )
-    gated = mixer.norm(scan_out.reshape(bsz, seq_len, -1), gate)
-    return hidden_states + mixer.out_proj(gated.to(dtype))
-
-
 class _Mamba2Layer(nn.Module):
-    """Adapter exposing transformers' Mamba2Block with Gemma4DenseBlock's forward signature."""
+    """Pure-PyTorch Mamba-2 SSM layer backed by transformers' Mamba2Block weights."""
 
     def __init__(self, hidden_size: int, stage_cfg: dict[str, Any], layer_idx: int) -> None:
         super().__init__()
@@ -144,9 +95,43 @@ class _Mamba2Layer(nn.Module):
     ) -> torch.Tensor:
         if doc_mask is not None:
             raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
-        if _HAS_MAMBA_KERNELS:
-            return self.block(hidden_states, attention_mask=attention_mask).to(hidden_states.dtype)
-        return _mamba2_block_torch(self.block, hidden_states, attention_mask).to(hidden_states.dtype)
+        from transformers.models.mamba2.modeling_mamba2 import apply_mask_to_padding_states
+
+        bsz, seq_len, _ = hidden_states.shape
+        dtype = hidden_states.dtype
+        mixer: Any = self.block.mixer
+        norm: Any = self.block.norm
+        normed = apply_mask_to_padding_states(norm(hidden_states.to(dtype=norm.weight.dtype)), attention_mask)
+        gate, x_bc, dt = mixer.in_proj(normed).split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
+
+        x_bc = F.silu(
+            F.conv1d(
+                x_bc.transpose(1, 2),
+                mixer.conv1d.weight,
+                mixer.conv1d.bias,
+                padding=mixer.conv_kernel_size - 1,
+                groups=mixer.conv_dim,
+            )[:, :, :seq_len]
+        )
+        x_bc = apply_mask_to_padding_states(x_bc.transpose(1, 2), attention_mask)
+        x, B, C = torch.split(
+            x_bc,
+            [mixer.intermediate_size, mixer.n_groups * mixer.ssm_state_size, mixer.n_groups * mixer.ssm_state_size],
+            dim=-1,
+        )
+        scan_out = _fast_mamba2_chunk_scan(
+            x.view(bsz, seq_len, mixer.num_heads, mixer.head_dim),
+            dt,
+            -torch.exp(mixer.A_log.float()),
+            B.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
+            C.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
+            chunk_size=mixer.chunk_size,
+            D=mixer.D,
+            dt_bias=mixer.dt_bias,
+            dt_limit=mixer.time_step_limit,
+        )
+        gated = mixer.norm(scan_out.reshape(bsz, seq_len, -1), gate)
+        return (hidden_states + mixer.out_proj(gated.to(dtype))).to(dtype)
 
 
 def _build_stage_blocks(

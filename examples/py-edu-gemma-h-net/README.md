@@ -51,7 +51,6 @@ uv run python main.py configs/hnet_1stage.yaml
 uv run python main.py configs/hnet_1stage_mamba.yaml
 uv run python main.py configs/hnet_2stage.yaml
 ```
-*(Optional on CUDA GPUs: installing `causal-conv1d` and `mamba-ssm` makes `transformers`' `Mamba2Block` use fused CUDA kernels automatically instead of its PyTorch fallback.)*
 
 For local TensorBoard instead of ClearML, set `logger: tensorboard` in the config and run:
 
