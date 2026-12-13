@@ -33,8 +33,8 @@ class HNetExperimentTests(unittest.TestCase):
             "decoder_layers": 1,
             "target_compression": 4.0,
         }
-        if block_type == "mamba2":
-            stage0 |= {"head_dim": 16, "mamba_expand": 2, "mamba_state_size": 16, "mamba_chunk_size": 16}
+        if block_type == "ssm":
+            stage0 |= {"ssm_expand": 2, "ssm_conv_kernel": 4}
         else:
             stage0 |= {
                 "num_attention_heads": 2,
@@ -96,7 +96,7 @@ class HNetExperimentTests(unittest.TestCase):
         for name, vocab_size, pad_id in (
             ("dense.yaml", 8193, 8192),
             ("hnet_1stage.yaml", 258, 257),
-            ("hnet_1stage_mamba.yaml", 258, 257),
+            ("hnet_1stage_ssm.yaml", 258, 257),
             ("hnet_2stage.yaml", 258, 257),
         ):
             configs = load_grid_configs(root / "configs" / name, ProjectConfig)
@@ -109,7 +109,7 @@ class HNetExperimentTests(unittest.TestCase):
 
     def test_causality_and_left_padding_invariance(self) -> None:
         torch.manual_seed(0)
-        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "ssm")):
             model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             model.eval()
 
@@ -159,7 +159,12 @@ class HNetExperimentTests(unittest.TestCase):
             global_head_dim=16,
             pad_token_id=257,
         )
-        for model in (dense, self._small_hnet(num_stages=1), self._small_hnet(num_stages=2)):
+        for model in (
+            dense,
+            self._small_hnet(num_stages=1),
+            self._small_hnet(num_stages=2),
+            self._small_hnet(num_stages=1, block_type="ssm"),
+        ):
             model.eval()
             with torch.no_grad():
                 packed_logits = model(
@@ -177,45 +182,9 @@ class HNetExperimentTests(unittest.TestCase):
                 (packed_logits[:, first_len : first_len + second_len] - second_ref).abs().max().item(), 1e-5
             )
 
-        with self.assertRaises(ValueError):
-            self._small_hnet(num_stages=1, block_type="mamba2")(
-                packed["input_ids"],
-                attention_mask=packed["attention_mask"],
-                position_ids=packed["position_ids"],
-            )
-
-    def test_mamba2_weights_initialized_and_zero_pad_safe(self) -> None:
-        model = self._small_hnet(num_stages=1, block_type="mamba2")
-        mixer = model.hnet.encoder[0].block.mixer
-        self.assertIsNone(mixer.conv1d.bias)
-        self.assertTrue(torch.equal(mixer.D, torch.ones_like(mixer.D)))
-        expected_a = torch.log(torch.arange(1, mixer.num_heads + 1, dtype=torch.float32))
-        self.assertTrue(torch.allclose(mixer.A_log, expected_a))
-        dt = torch.nn.functional.softplus(mixer.dt_bias)
-        self.assertTrue(((dt >= 0.001) & (dt <= 0.1 + 1e-6)).all().item())
-
-        # Training mode must keep left-padding states strictly zero before the first real token.
-        model.train()
-        padded = torch.full((1, 8), 257, dtype=torch.long)
-        padded[:, 4:] = 65
-        mask = torch.tensor([[0, 0, 0, 0, 1, 1, 1, 1]])
-        x = model.token_embedding(padded) * model.embedding_scale
-        out = model.hnet.encoder[0](x, attention_mask=mask)
-        self.assertEqual(out[:, :4].abs().max().item(), 0.0)
-
-        # Fast einsum Mamba2 path must match transformers' reference Mamba2Block in forward and backward.
-        ref_x = x.detach().clone().requires_grad_(True)
-        fast_x = x.detach().clone().requires_grad_(True)
-        ref_out = model.hnet.encoder[0].block(ref_x, attention_mask=mask)
-        fast_out = model.hnet.encoder[0](fast_x, attention_mask=mask)
-        self.assertLess((ref_out - fast_out).abs().max().item(), 1e-4)
-        ref_out.sum().backward()
-        fast_out.sum().backward()
-        self.assertLess((ref_x.grad - fast_x.grad).abs().max().item(), 1e-4)
-
     def test_gradients_flow_through_routing_and_backbone(self) -> None:
         torch.manual_seed(1)
-        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "ssm")):
             model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             criterion = Gemma4HNetCausalLMLoss(ratio_loss_coef=0.03)
             model.train()
@@ -266,7 +235,7 @@ class HNetExperimentTests(unittest.TestCase):
         batch = collate(items)
         self.assertEqual(batch["target_bytes"].tolist(), [len(it.target.encode("utf-8")) for it in items])
 
-        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
+        for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "ssm")):
             model = self._small_hnet(num_stages=num_stages, block_type=block_type)
             criterion = Gemma4HNetCausalLMLoss(ratio_loss_coef=0.03)
             optimizer = torch.optim.AdamW(model.parameters(), lr=5e-3)

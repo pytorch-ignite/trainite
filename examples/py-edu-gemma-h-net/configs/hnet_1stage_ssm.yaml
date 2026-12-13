@@ -6,22 +6,18 @@ model:
   collate_fn_target: models.gemma4_dense.CausalLMCollateFn
   hidden_size: 256
   stages:
-    - block_type: mamba2
+    - block_type: ssm
       hidden_size: 256
       encoder_layers: 2
       decoder_layers: 2
-      head_dim: 64
-      mamba_expand: 2
-      mamba_state_size: 64
-      mamba_n_groups: 1
-      mamba_conv_kernel: 4
-      mamba_chunk_size: 32
+      ssm_expand: 2
+      ssm_conv_kernel: 4
       target_compression: 4.0
   main_hidden_size: 256
   main_num_layers: 8
   main_num_attention_heads: 4
   main_num_key_value_heads: 2
-  main_dense_intermediate_size: 1560
+  main_dense_intermediate_size: 1416
   main_head_dim: 64
   main_layer_types: null
   main_layer_pattern: sssg
@@ -74,10 +70,11 @@ trainer:
   humaneval_batch_size: 16
   humaneval_strip_docstrings: true
   grad_clip_norm: 1.0
-  pack: false
+  pack: true
+  pack_max_seq_len: 2048
 output:
   root: outputs
-  run_name: gemma4_hnet_1stage_mamba__py_edu_13m
+  run_name: gemma4_hnet_1stage_ssm__py_edu_13m
 logger: clearml
 seed: 42
 device: null

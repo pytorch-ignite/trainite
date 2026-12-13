@@ -8,127 +8,44 @@ from torch.utils.checkpoint import checkpoint
 from models.gemma4_dense import build_gemma4_layers, doc_mask_from_positions
 
 
-def _fast_mamba2_chunk_scan(
-    hidden_states: torch.Tensor,
-    dt: torch.Tensor,
-    A: torch.Tensor,
-    B: torch.Tensor,
-    C: torch.Tensor,
-    chunk_size: int,
-    D: torch.Tensor,
-    dt_bias: torch.Tensor,
-    dt_limit: tuple[float, float],
-) -> torch.Tensor:
-    """Memory-efficient SSD chunk scan (avoids transformers' 6D broadcast tensor)."""
-    from transformers.models.mamba2.modeling_mamba2 import pad_tensor_by_size, reshape_into_chunks, segment_sum
-
-    bsz, seq_len, num_heads, head_dim = hidden_states.shape
-    num_groups = B.shape[2]
-    dt = torch.clamp(F.softplus(dt + dt_bias.to(dt.dtype)), min=dt_limit[0], max=dt_limit[1])
-
-    x = hidden_states.float()
-    B = B.float().repeat_interleave(num_heads // num_groups, dim=2, output_size=num_heads)
-    C = C.float().repeat_interleave(num_heads // num_groups, dim=2, output_size=num_heads)
-
-    pad_size = (chunk_size - seq_len % chunk_size) % chunk_size
-    D_res = D[..., None] * pad_tensor_by_size(x, pad_size)
-    x = x * dt[..., None].float()
-    A = A.to(x.dtype) * dt.float()
-    x, A, B, C = [reshape_into_chunks(t, pad_size, chunk_size) for t in (x, A, B, C)]
-
-    A = A.permute(0, 3, 1, 2)
-    A_cumsum = torch.cumsum(A, dim=-1)
-    L = torch.exp(segment_sum(A))
-
-    # Keep all contractions <= 5D so batch=64, seq=2048 stays ~0.3 GB instead of 12.5 GB.
-    G = torch.einsum("bclhn,bcshn->bhcls", C, B)
-    Y_diag = torch.einsum("bhcls,bcshp->bclhp", G * L, x)
-
-    decay_states = torch.exp(A_cumsum[..., -1:] - A_cumsum).permute(0, 2, 3, 1)[..., None]
-    states = torch.einsum("bclhn,bclhp->bchpn", B, x * decay_states)
-
-    states_padded = F.pad(states, (0, 0, 0, 0, 0, 0, 1, 0))
-    decay_chunk = torch.exp(segment_sum(F.pad(A_cumsum[..., -1], (1, 0))))
-    new_states = torch.einsum("bhzc,bchpn->bzhpn", decay_chunk, states_padded)[:, :-1]
-
-    state_decay_out = torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
-    Y_off = torch.einsum("bclhn,bchpn->bclhp", C, new_states) * state_decay_out
-
-    out = (Y_diag + Y_off).reshape(bsz, -1, num_heads, head_dim) + D_res
-    return out[:, :seq_len] if pad_size > 0 else out
+def _associative_scan(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Solve z_t = a_t * z_{t-1} + b_t in O(log L) steps; a broadcasts over b's trailing dims."""
+    length = b.shape[1]
+    stride = 1
+    while stride < length:
+        a_stride = a[:, stride:]
+        if a_stride.ndim < b.ndim:
+            a_stride = a_stride.unsqueeze(-1)
+        b = torch.cat([b[:, :stride], a_stride * b[:, :-stride] + b[:, stride:]], dim=1)
+        a = torch.cat([a[:, :stride], a[:, stride:] * a[:, :-stride]], dim=1)
+        stride *= 2
+    return b
 
 
-class _Mamba2Layer(nn.Module):
-    """Pure-PyTorch Mamba-2 SSM layer backed by transformers' Mamba2Block weights."""
+class _SSMLayer(nn.Module):
+    """Pure-PyTorch diagonal gated SSM (RG-LRU style) with packed-document isolation."""
 
-    def __init__(self, hidden_size: int, stage_cfg: dict[str, Any], layer_idx: int) -> None:
+    def __init__(self, hidden_size: int, stage_cfg: dict[str, Any]) -> None:
         super().__init__()
-        from transformers.models.mamba2.configuration_mamba2 import Mamba2Config
-        from transformers.models.mamba2.modeling_mamba2 import Mamba2Block
+        inner_dim = stage_cfg.get("ssm_expand", 2) * hidden_size
+        self.conv_kernel = stage_cfg.get("ssm_conv_kernel", 4)
+        self.norm = nn.RMSNorm(hidden_size, eps=1e-6)
+        self.in_proj = nn.Linear(hidden_size, 2 * inner_dim, bias=False)
+        self.gate_proj = nn.Linear(hidden_size, 2 * inner_dim, bias=False)
+        self.conv_weight = nn.Parameter(torch.empty(self.conv_kernel, inner_dim))
+        nn.init.normal_(self.conv_weight, mean=0.0, std=0.02)
+        # Multi-timescale decay initialized across [0.5, 4.0] in softplus space.
+        self.A_log = nn.Parameter(torch.linspace(0.5, 4.0, inner_dim).log())
+        self.out_norm = nn.RMSNorm(inner_dim, eps=1e-6)
+        self.out_proj = nn.Linear(inner_dim, hidden_size, bias=False)
 
-        expand = stage_cfg.get("mamba_expand", 2)
-        head_dim = stage_cfg.get("head_dim", 64)
-        inner_dim = expand * hidden_size
-        if inner_dim % head_dim != 0:
-            raise ValueError(f"Mamba2 expand * hidden_size ({inner_dim}) must be divisible by head_dim ({head_dim})")
-        cfg = Mamba2Config(
-            hidden_size=hidden_size,
-            state_size=stage_cfg.get("mamba_state_size", 64),
-            num_heads=inner_dim // head_dim,
-            head_dim=head_dim,
-            expand=expand,
-            n_groups=stage_cfg.get("mamba_n_groups", 1),
-            conv_kernel=stage_cfg.get("mamba_conv_kernel", 4),
-            chunk_size=stage_cfg.get("mamba_chunk_size", 32),
-            use_conv_bias=False,
-            residual_in_fp32=False,
-        )
-        self.block = Mamba2Block(cfg, layer_idx=layer_idx)
-        # Mamba2Block constructs Mamba2Mixer with initialize_mixer_weights=False, leaving A_log/D/dt_bias uninitialized.
-        self.block.mixer.init_mamba2_weights()
-
-    def _forward_impl(
-        self,
-        hidden_states: torch.Tensor,
-        attention_mask: torch.Tensor | None,
-    ) -> torch.Tensor:
-        from transformers.models.mamba2.modeling_mamba2 import apply_mask_to_padding_states
-
-        bsz, seq_len, _ = hidden_states.shape
-        dtype = hidden_states.dtype
-        mixer: Any = self.block.mixer
-        norm: Any = self.block.norm
-        normed = apply_mask_to_padding_states(norm(hidden_states.to(dtype=norm.weight.dtype)), attention_mask)
-        gate, x_bc, dt = mixer.in_proj(normed).split([mixer.intermediate_size, mixer.conv_dim, mixer.num_heads], dim=-1)
-
-        x_bc = F.silu(
-            F.conv1d(
-                x_bc.transpose(1, 2),
-                mixer.conv1d.weight,
-                mixer.conv1d.bias,
-                padding=mixer.conv_kernel_size - 1,
-                groups=mixer.conv_dim,
-            )[:, :, :seq_len]
-        )
-        x_bc = apply_mask_to_padding_states(x_bc.transpose(1, 2), attention_mask)
-        x, B, C = torch.split(
-            x_bc,
-            [mixer.intermediate_size, mixer.n_groups * mixer.ssm_state_size, mixer.n_groups * mixer.ssm_state_size],
-            dim=-1,
-        )
-        scan_out = _fast_mamba2_chunk_scan(
-            x.view(bsz, seq_len, mixer.num_heads, mixer.head_dim),
-            dt,
-            -torch.exp(mixer.A_log.float()),
-            B.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
-            C.view(bsz, seq_len, mixer.n_groups, mixer.ssm_state_size),
-            chunk_size=mixer.chunk_size,
-            D=mixer.D,
-            dt_bias=mixer.dt_bias,
-            dt_limit=mixer.time_step_limit,
-        )
-        gated = mixer.norm(scan_out.reshape(bsz, seq_len, -1), gate)
-        return (hidden_states + mixer.out_proj(gated.to(dtype))).to(dtype)
+    def _causal_conv(self, x: torch.Tensor, mask: torch.Tensor, doc_ids: torch.Tensor) -> torch.Tensor:
+        out = x * self.conv_weight[0]
+        for k in range(1, min(self.conv_kernel, x.shape[1])):
+            same_doc = (doc_ids[:, k:] == doc_ids[:, :-k]) & mask[:, :-k]
+            shifted = F.pad(x[:, :-k] * same_doc.unsqueeze(-1), (0, 0, k, 0))
+            out = out + shifted * self.conv_weight[k]
+        return out
 
     def forward(
         self,
@@ -137,12 +54,36 @@ class _Mamba2Layer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         doc_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if doc_mask is not None:
-            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
-        if self.training and torch.is_grad_enabled():
-            # Recompute scan intermediates in backward to keep VRAM O(L*d) without fused CUDA kernels.
-            return checkpoint(self._forward_impl, hidden_states, attention_mask, use_reentrant=False)
-        return self._forward_impl(hidden_states, attention_mask)
+        mask = torch.ones(hidden_states.shape[:2], dtype=torch.bool, device=hidden_states.device)
+        if attention_mask is not None:
+            mask = attention_mask.bool()
+        if position_ids is None:
+            position_ids = (mask.to(torch.long).cumsum(dim=-1) - 1).clamp(min=0)
+        doc_ids, _ = doc_mask_from_positions(position_ids, mask)
+
+        normed = torch.where(mask.unsqueeze(-1), self.norm(hidden_states), 0.0)
+        gate, x = self.in_proj(normed).chunk(2, dim=-1)
+        x = F.silu(self._causal_conv(x, mask, doc_ids))
+
+        r_a, r_i = self.gate_proj(normed).chunk(2, dim=-1)
+        r_a = torch.sigmoid(r_a.float())
+        r_i = torch.sigmoid(r_i.float())
+
+        a = torch.exp(-F.softplus(self.A_log.float()) * r_a)
+        first_real = ~F.pad(mask[:, :-1], (1, 0), value=False)
+        new_doc = doc_ids != F.pad(doc_ids[:, :-1], (1, 0), value=-1)
+        reset = ~mask | new_doc | first_real
+        a = torch.where(reset.unsqueeze(-1), 0.0, a)
+        b = torch.where(mask.unsqueeze(-1), (1.0 - a) * r_i * x.float(), 0.0)
+
+        # Checkpoint the 11-step scan so intermediates are freed during forward.
+        h = (
+            checkpoint(_associative_scan, a, b, use_reentrant=False)
+            if (self.training and torch.is_grad_enabled())
+            else _associative_scan(a, b)
+        )
+        y = self.out_norm(h.to(hidden_states.dtype)) * F.silu(gate)
+        return hidden_states + self.out_proj(y)
 
 
 def _build_stage_blocks(
@@ -154,8 +95,8 @@ def _build_stage_blocks(
     gemma_kwargs: dict[str, Any],
 ) -> nn.ModuleList:
     block_type = stage_cfg.get("block_type", "gemma4")
-    if block_type == "mamba2":
-        return nn.ModuleList(_Mamba2Layer(hidden_size, stage_cfg, layer_idx=i) for i in range(num_layers))
+    if block_type == "ssm":
+        return nn.ModuleList(_SSMLayer(hidden_size, stage_cfg) for _ in range(num_layers))
     if block_type != "gemma4":
         raise ValueError(f"Unknown stage block_type: {block_type!r}")
     n_heads = stage_cfg.get("num_attention_heads", default_heads)
@@ -250,18 +191,12 @@ def _dechunk(
     plug_back_idx: torch.Tensor,
     attention_mask: torch.Tensor,
 ) -> torch.Tensor:
-    # Parallel O(log M) scan in fp32 for z_t = p_t * v_t + (1 - p_t) * z_{t-1}.
     a = torch.where(chunk_mask, 1.0 - chunk_probs, torch.ones_like(chunk_probs))
     b = torch.where(chunk_mask.unsqueeze(-1), chunk_probs.unsqueeze(-1) * chunk_states.float(), 0.0)
-    stride = 1
-    while stride < chunk_states.shape[1]:
-        a_next = a[:, stride:] * a[:, :-stride]
-        b_next = a[:, stride:].unsqueeze(-1) * b[:, :-stride] + b[:, stride:]
-        a = torch.cat([a[:, :stride], a_next], dim=1)
-        b = torch.cat([b[:, :stride], b_next], dim=1)
-        stride *= 2
-
-    expanded = b.gather(1, plug_back_idx.unsqueeze(-1).expand(-1, -1, chunk_states.shape[-1])).to(chunk_states.dtype)
+    smoothed = _associative_scan(a, b)
+    expanded = smoothed.gather(1, plug_back_idx.unsqueeze(-1).expand(-1, -1, chunk_states.shape[-1])).to(
+        chunk_states.dtype
+    )
     return torch.where(attention_mask.bool().unsqueeze(-1), expanded, torch.zeros_like(expanded))
 
 

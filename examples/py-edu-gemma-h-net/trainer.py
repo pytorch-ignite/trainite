@@ -240,10 +240,6 @@ class Trainer:
         self.ignore_index: int = getattr(self.criterion, "ignore_index", -100)
         self.requires_hnet_info = getattr(self.criterion, "requires_hnet_info", False)
         self.train_forward_kwargs = {"return_routing_info": True} if self.requires_hnet_info else {}
-        if self.trainer_config.pack and any(
-            s.get("block_type") == "mamba2" for s in getattr(config.model, "stages", None) or []
-        ):
-            raise ValueError("Mamba2 stages do not isolate packed documents; set trainer.pack=false")
 
         # Build train/val/test DataLoaders from the data config
         train_loader, train_eval_loader, val_loader, test_loader = build_dataloaders(
