@@ -217,9 +217,13 @@ def test_init_generates_valid_project(models: list[str], dataset: str, trainer: 
         assert generated_config["project_name"] == project_dir.name
         assert generated_config["output"]["run_name"] == (f"{models[0]}__{dataset}".replace("-", "_"))
         assert generated_config["model"]["_target_"].startswith("models.")
-        assert generated_config["model"]["collate_fn_target"] == "utils.CausalLMCollateFn"
-        loss_symbol = "GemmaMoECausalLMLoss" if models[0] == "gemma4-moe" else "CausalLMCrossEntropyLoss"
-        assert generated_config["loss"]["_target_"] == f"models.{model_specs[0].name}.{loss_symbol}"
+        assert generated_config["trainer"]["collate_fn"]["_target_"] == "trainer.CausalLMCollateFn"
+        expected_loss_target = (
+            f"models.{model_specs[0].name}.GemmaMoECausalLMLoss"
+            if models[0] == "gemma4-moe"
+            else "trainer.CausalLMCrossEntropyLoss"
+        )
+        assert generated_config["loss"]["_target_"] == expected_loss_target
         assert not (project_dir / "losses").exists()
 
         # Check if python files are parseable
@@ -596,8 +600,8 @@ def test_primary_model_drives_generated_config(tmp_path):
     # The primary model drives config.yaml and the run name even though it is
     # not first in the selection.
     assert "basic_transformer" in generated_config["model"]["_target_"]
-    assert generated_config["model"]["collate_fn_target"] == "utils.CausalLMCollateFn"
-    assert generated_config["loss"]["_target_"] == "models.basic_transformer.CausalLMCrossEntropyLoss"
+    assert generated_config["trainer"]["collate_fn"]["_target_"] == "trainer.CausalLMCollateFn"
+    assert generated_config["loss"]["_target_"] == "trainer.CausalLMCrossEntropyLoss"
     assert generated_config["output"]["run_name"] == "basic_transformer__string_reverse"
 
     # Both selected models are still generated.

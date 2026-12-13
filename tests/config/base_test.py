@@ -4,8 +4,10 @@ import pytest
 from pydantic import ValidationError
 
 from trainite.config.base import (
+    CollateFnConfig,
     DataConfigBase,
     DataWithAutoSplit,
+    LossConfig,
     SplitConfig,
     DatasetConfig,
     TrainerConfig,
@@ -14,6 +16,7 @@ from trainite.config.base import (
     OutputConfig,
     ProjectConfig,
 )
+from trainite.config.trainers import DecoderTrainerConfig
 
 
 class MockComponent(DatasetConfig):
@@ -126,6 +129,7 @@ def test_project_config_str():
         project_name="test",
         preprocessor=PreprocessorConfig(_target_="a.B"),
         model=MockModelConfig(_target_="a.C"),
+        loss=LossConfig(_target_="a.L"),
         output=OutputConfig(root="out", run_name="run"),
         data=DataWithAutoSplit(
             dataset=MockDataset(_target_="a.D"),
@@ -141,3 +145,17 @@ def test_project_config_str():
     assert parsed["data"]["dataset"]["_target_"] == "a.D"
     assert parsed["data"]["dataset"]["per_seq_size"] == 256
     assert parsed["model"]["hidden_size"] == 64
+
+
+def test_trainer_config_default_collate():
+    assert TrainerConfig().collate_fn is None
+    config = DecoderTrainerConfig()
+    assert config.collate_fn is not None
+    assert config.collate_fn.target.endswith("CausalLMCollateFn")
+    assert config.collate_fn.pack is False
+
+
+@pytest.mark.parametrize("cfg_cls", [LossConfig, CollateFnConfig])
+def test_base_configs_require_target(cfg_cls):
+    with pytest.raises(ValidationError, match="Field required"):
+        cfg_cls()

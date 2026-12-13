@@ -100,11 +100,11 @@ Number of random prompt samples to generate and log during the evaluation infere
 ### `max_inference_new_tokens`
 Maximum number of new tokens to generate per sample.
 
-### `pack`
-When `true`, packs multiple training sequences into shared rows using First-Fit Decreasing bin-packing and passes `position_ids` resetting at each sequence boundary. Models must accept `position_ids` and isolate attention per packed sequence; validation, test, and training-set metric evaluation stay left-padded.
+### `collate_fn`
+Batch construction config (`trainite init` populates `_target_: trainer.CausalLMCollateFn`). When setting `collate_fn` in `config.yaml`, `_target_` is required (or set `collate_fn: null` to use the DataLoader default). Options passed to `CausalLMCollateFn`:
 
-### `pack_max_seq_len`
-Maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
+- `pack`: when `true`, packs multiple training sequences into shared rows using First-Fit Decreasing bin-packing and emits `position_ids` (resetting at each sequence boundary) plus a `doc_mask` isolating attention per packed sequence. Validation, test, and training-set metric evaluation stay left-padded.
+- `max_seq_len`: maximum packed sequence length per row when `pack` is `true` (optional; defaults to the longest item in each batch). Raises an error if a training item exceeds this length.
 
 ## Distributed Training (Multi-GPU)
 
@@ -164,6 +164,12 @@ trainer:
   precision: bf16  # float32, fp16, or bf16
   log_every_steps: 20
   grad_clip_norm: 1.0
+  inference_every_epochs: null
+  inference_num_samples: 5
+  max_inference_new_tokens: 16
+  inference_temperature: null
+  collate_fn:
+    _target_: trainer.CausalLMCollateFn
 ```
 
 ## Good starting rule

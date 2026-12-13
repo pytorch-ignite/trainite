@@ -12,7 +12,7 @@ from trainite.datasets.counting import (
 )
 from trainite.datasets.transformed import TransformedDataset
 from trainite.preprocessors.char_tokenizer import CharTokenizer
-from trainite.config.registry import MODEL_SPECS
+from trainite.config.trainers import CausalLMCollateFnConfig
 from trainite.shared.utils import get_target
 
 
@@ -109,8 +109,7 @@ def test_counting_transform_and_collator():
     assert dp.train_label_ids[0] == 0  # Targets prepend 0 for BOS position
 
     # Verify collator
-    model_spec = MODEL_SPECS["basic-transformer"]
-    collate_fn_cls = get_target(model_spec.collate_fn_target)
+    collate_fn_cls = get_target(CausalLMCollateFnConfig().target)
     collate_fn = collate_fn_cls(tokenizer=tokenizer)
 
     loader = DataLoader(transformed_dataset, batch_size=4, collate_fn=collate_fn)

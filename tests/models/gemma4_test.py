@@ -540,14 +540,20 @@ def test_gemma4_packed_forward_matches_unpacked(model_factory):
         packed_ids = torch.tensor([[5, 6, 7, 8, 9, 10, 11, 0]])
         packed_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 0]])
         packed_pos = torch.tensor([[0, 1, 2, 3, 0, 1, 2, 0]])
-        out_packed = model(packed_ids, attention_mask=packed_mask, position_ids=packed_pos)
+        packed_doc = (torch.diff(packed_pos, prepend=packed_pos[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+        packed_doc = packed_doc[:, :, None] == packed_doc[:, None, :]
+        out_packed = model(packed_ids, attention_mask=packed_mask, position_ids=packed_pos, doc_mask=packed_doc)
 
     torch.testing.assert_close(out_packed[:, :4], out1, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(out_packed[:, 4:7], out2, atol=1e-5, rtol=1e-5)
 
     if model_factory is make_moe_model:
         logits_moe, router_infos = model(
-            packed_ids, attention_mask=packed_mask, position_ids=packed_pos, return_router_info=True
+            packed_ids,
+            attention_mask=packed_mask,
+            position_ids=packed_pos,
+            doc_mask=packed_doc,
+            return_router_info=True,
         )
         assert logits_moe.shape == out_packed.shape
         assert router_infos.shape == (2, 2, 3)

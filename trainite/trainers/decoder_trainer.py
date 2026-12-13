@@ -1,5 +1,6 @@
 import html
 import logging
+from typing import Any
 
 from accelerate import Accelerator
 import torch
@@ -9,12 +10,11 @@ from ignite.handlers.clearml_logger import ClearMLSaver
 from ignite.handlers.logger_utils import setup_clearml_logging, setup_tb_logging
 from ignite.metrics import Accuracy, Loss, Metric, RunningAverage
 from ignite.utils import setup_logger
+from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import DataLoader
 
-from trainite.config.base import (
-    ProjectConfig,
-    TrainerConfig,
-)
+from trainite.config.base import ProjectConfig, TrainerConfig
 
 from trainite.shared.utils import (
     attach_early_stopping,
@@ -111,9 +111,7 @@ class Trainer:
             config.data,
             self.tokenizer,
             config.seed,
-            collate_fn_target=config.model.collate_fn_target,
-            pack=self.trainer_config.pack,
-            pack_max_seq_len=self.trainer_config.pack_max_seq_len,
+            collate_config=self.trainer_config.collate_fn,
             ignore_index=self.ignore_index,
         )
         self.model = build_model(
@@ -121,11 +119,13 @@ class Trainer:
         )
         self.optimizer = instantiate(config.optimizer, params=self.model.parameters())
         self.epochs: int = self.trainer_config.epochs
-        self.grad_clip_norm: float | None = getattr(self.trainer_config, "grad_clip_norm", None)
-        self.inference_every_epochs = self.trainer_config.inference_every_epochs
-        self.inference_num_samples = self.trainer_config.inference_num_samples
-        self.max_inference_new_tokens = self.trainer_config.max_inference_new_tokens
-        self.inference_temperature = self.trainer_config.inference_temperature
+        self.grad_clip_norm: float | None = self.trainer_config.grad_clip_norm
+        (
+            self.inference_every_epochs,
+            self.inference_num_samples,
+            self.max_inference_new_tokens,
+            self.inference_temperature,
+        ) = self._read_inference_config()
 
         # Prepare components for distributed execution and mixed precision
         (
@@ -268,6 +268,8 @@ class Trainer:
         forward_kwargs = dict(self.train_forward_kwargs)
         if (position_ids := batch.get("position_ids")) is not None:
             forward_kwargs["position_ids"] = position_ids.to(self.device)
+        if (doc_mask := batch.get("doc_mask")) is not None:
+            forward_kwargs["doc_mask"] = doc_mask.to(self.device)
         outputs = self.model(inputs, attention_mask=attention_mask, **forward_kwargs)
         logits = outputs if isinstance(outputs, torch.Tensor) else outputs[0]
         loss = self.criterion(outputs, targets)
@@ -428,6 +430,36 @@ class Trainer:
             metrics[f"{prefix}_token_accuracy"] = token_acc
 
         return metrics
+
+    def _read_inference_config(self) -> tuple[int | None, int, int, float | None]:
+        """Validate and extract required decoder-specific inference fields from trainer config."""
+        cfg = self.trainer_config
+        fields = (
+            "inference_every_epochs",
+            "inference_num_samples",
+            "max_inference_new_tokens",
+            "inference_temperature",
+        )
+        if unknown := sorted(set(cfg.model_extra or {}) - set(fields)):
+            raise ValueError(f"Unknown trainer config field(s): {', '.join(unknown)}")
+        if missing := [name for name in fields if not hasattr(cfg, name)]:
+            raise ValueError(f"Missing required decoder trainer config field(s): {', '.join(missing)}")
+
+        every_epochs, num_samples, max_new_tokens, temperature = (getattr(cfg, name) for name in fields)
+        for name, val in (
+            ("inference_every_epochs", every_epochs),
+            ("inference_num_samples", num_samples),
+            ("max_inference_new_tokens", max_new_tokens),
+        ):
+            if (val is None and name != "inference_every_epochs") or (
+                val is not None and (isinstance(val, bool) or not isinstance(val, int) or val <= 0)
+            ):
+                raise ValueError(f"'{name}' must be a positive integer, got {val!r}.")
+        if temperature is not None and (
+            isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature <= 0
+        ):
+            raise ValueError(f"'inference_temperature' must be greater than 0, got {temperature!r}.")
+        return every_epochs, num_samples, max_new_tokens, temperature
 
     def attach_inference_logger(self) -> None:
         """Register the qualitative inference handler to run every N epochs.
@@ -601,3 +633,103 @@ class Trainer:
                 break
 
         return generated
+
+
+class CausalLMCrossEntropyLoss(nn.CrossEntropyLoss):
+    """Cross-entropy for logits with vocabulary in the last dimension."""
+
+    def forward(self, logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        return super().forward(logits.reshape(-1, logits.size(-1)), labels.reshape(-1))
+
+
+class CausalLMCollateFn:
+    """Collate causal-LM items with optional First-Fit Decreasing sequence packing.
+
+    Contract:
+        - ``pack=False``: left-pads ``input_ids``, ``attention_mask``, ``labels``.
+        - ``pack=True``: bin-packs items up to ``max_seq_len`` (right-padded) and
+          adds ``position_ids`` resetting from ``0`` per packed sequence plus a
+          ``doc_mask`` (B, S, S) isolating attention within each sequence.
+    """
+
+    def __init__(
+        self,
+        tokenizer: Any,
+        pack: bool = False,
+        max_seq_len: int | None = None,
+        ignore_index: int = -100,
+    ) -> None:
+        pad_id = getattr(tokenizer, "pad_token_id", None)
+        self.pad_token_id = pad_id if pad_id is not None else 0
+        self.ignore_index = ignore_index
+        self.pack = pack
+        self.max_seq_len = max_seq_len
+
+    def __call__(self, batch: list[Any]) -> dict[str, torch.Tensor]:
+        if not self.pack:
+            return {
+                "input_ids": pad_sequence(
+                    [x.train_input_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.pad_token_id,
+                    padding_side="left",
+                ),
+                "attention_mask": pad_sequence(
+                    [x.attention_mask for x in batch],
+                    batch_first=True,
+                    padding_value=0,
+                    padding_side="left",
+                ),
+                "labels": pad_sequence(
+                    [x.train_label_ids for x in batch],
+                    batch_first=True,
+                    padding_value=self.ignore_index,
+                    padding_side="left",
+                ),
+            }
+
+        max_item_len = max(len(x.train_input_ids) for x in batch)
+        if self.max_seq_len is not None and max_item_len > self.max_seq_len:
+            raise ValueError(f"Item length {max_item_len} exceeds pack max_seq_len={self.max_seq_len}.")
+        cap = self.max_seq_len if self.max_seq_len is not None else max_item_len
+
+        bins: list[list[Any]] = []
+        bin_lens: list[int] = []
+        for item in sorted(batch, key=lambda x: len(x.train_input_ids), reverse=True):
+            n = len(item.train_input_ids)
+            for idx, used in enumerate(bin_lens):
+                if used + n <= cap:
+                    bins[idx].append(item)
+                    bin_lens[idx] += n
+                    break
+            else:
+                bins.append([item])
+                bin_lens.append(n)
+
+        pos_range = torch.arange(max_item_len, dtype=torch.long)
+        position_ids = pad_sequence(
+            [torch.cat([pos_range[: len(x.train_input_ids)] for x in b]) for b in bins],
+            batch_first=True,
+            padding_value=0,
+        )
+        # Documents start wherever position_ids resets, so this is the single mask derivation.
+        doc_ids = (torch.diff(position_ids, prepend=position_ids[:, :1] - 1, dim=-1) != 1).cumsum(-1)
+        return {
+            "input_ids": pad_sequence(
+                [torch.cat([x.train_input_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.pad_token_id,
+            ),
+            "attention_mask": pad_sequence(
+                [torch.cat([x.attention_mask for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=0,
+            ),
+            "labels": pad_sequence(
+                [torch.cat([x.train_label_ids for x in b]) for b in bins],
+                batch_first=True,
+                padding_value=self.ignore_index,
+            ),
+            "position_ids": position_ids,
+            "doc_mask": doc_ids[:, :, None] == doc_ids[:, None, :],
+        }
