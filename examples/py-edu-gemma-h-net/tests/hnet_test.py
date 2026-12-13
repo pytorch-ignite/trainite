@@ -203,6 +203,16 @@ class HNetExperimentTests(unittest.TestCase):
         out = model.hnet.encoder[0](x, attention_mask=mask)
         self.assertEqual(out[:, :4].abs().max().item(), 0.0)
 
+        # Fast einsum Mamba2 path must match transformers' reference Mamba2Block in forward and backward.
+        ref_x = x.detach().clone().requires_grad_(True)
+        fast_x = x.detach().clone().requires_grad_(True)
+        ref_out = model.hnet.encoder[0].block(ref_x, attention_mask=mask)
+        fast_out = model.hnet.encoder[0](fast_x, attention_mask=mask)
+        self.assertLess((ref_out - fast_out).abs().max().item(), 1e-4)
+        ref_out.sum().backward()
+        fast_out.sum().backward()
+        self.assertLess((ref_x.grad - fast_x.grad).abs().max().item(), 1e-4)
+
     def test_gradients_flow_through_routing_and_backbone(self) -> None:
         torch.manual_seed(1)
         for num_stages, block_type in ((1, "gemma4"), (2, "gemma4"), (1, "mamba2")):
