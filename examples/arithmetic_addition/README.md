@@ -114,8 +114,17 @@ trainer:
   inference_every_epochs: 10
   max_inference_new_tokens: 16
   collate_fn:
-    pack: false
+    pack: true
+    max_seq_len: 128
 ```
+
+Training batches are packed (first-fit decreasing, up to `max_seq_len`
+tokens), with position ids reset per sequence and a document mask so
+packed sequences do not attend to each other, while validation, test
+and train-eval loaders stay unpacked. `max_seq_len` must be set to a
+number; with `null`, packing has no effect. Packing was only
+smoke-tested on CPU (float32, 1 epoch) for both digit orders, with no
+GPU or bf16 results and no speed claims.
 
 `hidden_size` must be divisible by `num_heads`, and the resulting head
 dimension must be even.

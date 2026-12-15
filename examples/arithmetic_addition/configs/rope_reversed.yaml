@@ -59,8 +59,8 @@ trainer:
   grad_clip_norm: 1.0
   collate_fn:
     _target_: trainer.CausalLMCollateFn
-    pack: false
-    max_seq_len: null
+    pack: true
+    max_seq_len: 128
   inference_every_epochs: 10
   inference_num_samples: 5
   max_inference_new_tokens: 16
