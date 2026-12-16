@@ -19,7 +19,7 @@ loss:
 data:
   dataset:
     _target_: dataset_impl.arithmetic_addition.ArithmeticAdditionDataset
-    size: 50000
+    size: 1000000
     min_digits: 2
     max_digits: 6
     seed: 42

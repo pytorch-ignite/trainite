@@ -57,7 +57,7 @@ preprocessor:
 
 data:
   dataset:
-    size: 50000
+    size: 1000000
     min_digits: 2
     max_digits: 6
     seed: 42
@@ -67,8 +67,10 @@ data:
   val_ratio: 0.1
 ```
 
-Train and validation are drawn from that one 50,000-problem pool
-(2- to 6-digit operands) with a 10% validation split, so they never
+The total dataset pool contains 1,000,000 addition problems with
+operands of 2 to 6 digits. Training and validation are drawn from
+this pool with a 10% validation split, resulting in approximately
+900,000 training samples and 100,000 validation samples, which never
 overlap. The standalone test split is a separate out-of-distribution
 (OOD) pool with longer operands, in the same LSB-first format:
 
