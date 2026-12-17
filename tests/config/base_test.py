@@ -159,3 +159,51 @@ def test_trainer_config_default_collate():
 def test_base_configs_require_target(cfg_cls):
     with pytest.raises(ValidationError, match="Field required"):
         cfg_cls()
+
+
+@pytest.mark.parametrize(
+    "cfg_cls, valid_fields",
+    [
+        (
+            OutputConfig,
+            {"root": "out", "run_name": "run"},
+        ),
+        (
+            SplitConfig,
+            {"dataset": {"_target_": "dataset.train"}},
+        ),
+        (
+            DataConfigBase,
+            {
+                "train": {"dataset": {"_target_": "dataset.train"}},
+                "val": {"dataset": {"_target_": "dataset.val"}},
+            },
+        ),
+        (
+            DataWithAutoSplit,
+            {
+                "dataset": {"_target_": "dataset.all"},
+                "val_ratio": 0.1,
+            },
+        ),
+        (
+            ProjectConfig,
+            {
+                "project_name": "test",
+                "preprocessor": {"_target_": "a.B"},
+                "model": {"_target_": "a.C"},
+                "loss": {"_target_": "a.L"},
+                "output": {"root": "out", "run_name": "run"},
+                "data": {"dataset": {"_target_": "a.D"}},
+            },
+        ),
+    ],
+)
+def test_configs_reject_extra_fields(cfg_cls, valid_fields):
+    cfg_cls.model_validate(valid_fields)
+
+    with pytest.raises(
+        ValidationError,
+        match="Extra inputs are not permitted",
+    ):
+        cfg_cls.model_validate({**valid_fields, "extra_field": "not_allowed"})
