@@ -9,6 +9,7 @@ from trainite.config.base import get_target
 class ComponentSpec(BaseModel):
     model_config = ConfigDict(frozen=True)
     name: str
+    labels: tuple[str, ...] = ()
     implementation_path: Path
     config_cls_path: str
     implementation_symbol: str
@@ -49,6 +50,7 @@ class TrainerSpec(ComponentSpec):
 MODEL_SPECS = {
     "basic-transformer": ModelSpec(
         name="basic_transformer",
+        labels=("lm",),
         implementation_path=Path("trainite/models/basic_transformer.py"),
         config_cls_path="trainite.config.models.BasicTransformerModelConfig",
         implementation_symbol="BasicTransformerModel",
@@ -56,6 +58,7 @@ MODEL_SPECS = {
     ),
     "rope-transformer": ModelSpec(
         name="rope_transformer",
+        labels=("lm",),
         implementation_path=Path("trainite/models/rope_transformer.py"),
         config_cls_path="trainite.config.models.RoPETransformerModelConfig",
         implementation_symbol="RoPETransformerModel",
@@ -63,6 +66,7 @@ MODEL_SPECS = {
     ),
     "gemma4-moe": ModelSpec(
         name="gemma4_moe",
+        labels=("lm",),
         implementation_path=Path("trainite/models/gemma4_moe.py"),
         config_cls_path="trainite.config.models.Gemma4MoEModelConfig",
         implementation_symbol="Gemma4MoEModel",
@@ -71,6 +75,7 @@ MODEL_SPECS = {
     ),
     "gemma4-dense": ModelSpec(
         name="gemma4_dense",
+        labels=("lm",),
         implementation_path=Path("trainite/models/gemma4_dense.py"),
         config_cls_path="trainite.config.models.Gemma4DenseModelConfig",
         implementation_symbol="Gemma4DenseModel",
@@ -81,6 +86,7 @@ MODEL_SPECS = {
 DATASET_SPECS = {
     "string-reverse": DatasetSpec(
         name="string_reverse",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/string_reverse.py"),
         config_cls_path="trainite.config.datasets.StringReverseDataConfig",
         dataset_config_cls_path="trainite.config.datasets.StringReverseDatasetConfig",
@@ -91,6 +97,7 @@ DATASET_SPECS = {
     ),
     "counting": DatasetSpec(
         name="counting",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/counting.py"),
         config_cls_path="trainite.config.datasets.CountingDataConfig",
         dataset_config_cls_path="trainite.config.datasets.CountingDatasetConfig",
@@ -101,6 +108,7 @@ DATASET_SPECS = {
     ),
     "hugging-face": DatasetSpec(
         name="hugging_face",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/hugging_face.py"),
         config_cls_path="trainite.config.datasets.HuggingFaceDataConfig",
         dataset_config_cls_path="trainite.config.datasets.HuggingFaceDatasetConfig",
@@ -112,6 +120,7 @@ DATASET_SPECS = {
     ),
     "wikitext": DatasetSpec(
         name="wikitext",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/wikitext.py"),
         config_cls_path="trainite.config.datasets.WikiTextDataConfig",
         dataset_config_cls_path="trainite.config.datasets.WikiTextDatasetConfig",
@@ -123,6 +132,7 @@ DATASET_SPECS = {
     ),
     "ultrachat-200k": DatasetSpec(
         name="ultrachat_200k",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/ultrachat_200k.py"),
         config_cls_path="trainite.config.datasets.UltraChat200kDataConfig",
         dataset_config_cls_path="trainite.config.datasets.UltraChat200kDatasetConfig",
@@ -134,6 +144,7 @@ DATASET_SPECS = {
     ),
     "python-edu": DatasetSpec(
         name="python_edu",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/python_edu.py"),
         config_cls_path="trainite.config.datasets.PythonEduDataConfig",
         dataset_config_cls_path="trainite.config.datasets.PythonEduDatasetConfig",
@@ -145,6 +156,7 @@ DATASET_SPECS = {
     ),
     "arithmetic-addition": DatasetSpec(
         name="arithmetic_addition",
+        labels=("lm",),
         implementation_path=Path("trainite/datasets/arithmetic_addition.py"),
         config_cls_path="trainite.config.datasets.ArithmeticAdditionDataConfig",
         dataset_config_cls_path="trainite.config.datasets.ArithmeticAdditionDatasetConfig",
@@ -158,6 +170,7 @@ DATASET_SPECS = {
 TRAINER_SPECS = {
     "decoder-trainer": TrainerSpec(
         name="decoder_trainer",
+        labels=("lm",),
         implementation_path=Path("trainite/trainers/decoder_trainer.py"),
         config_cls_path="trainite.config.trainers.DecoderTrainerConfig",
         implementation_symbol="Trainer",
@@ -196,3 +209,17 @@ REGISTRY = {
     "trainers": TRAINER_SPECS,
     "preprocessors": PREPROCESSOR_SPECS,
 }
+
+def filter_compatible_specs(
+    trainer_labels: tuple[str, ...] | set[str] | list[str],
+    specs: dict[str, Any],
+) -> dict[str, Any]:
+    """Return specs that share at least one label with the selected trainer."""
+    trainer_set = set(trainer_labels)
+    if not trainer_set:
+        return {}
+    return {
+        key: spec
+        for key, spec in specs.items()
+        if trainer_set & set(spec.labels)
+    }

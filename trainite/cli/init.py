@@ -27,6 +27,7 @@ from trainite.config.registry import (
     DEFAULT_MODEL,
     DEFAULT_DATASET,
     DEFAULT_TRAINER,
+    filter_compatible_specs,
 )
 
 
@@ -328,6 +329,31 @@ def run_interactive_mode() -> None:
         "my-cool-experiment",
         "Directory to create the starter project in \n",
     )
+    trainer = _prompt_choice(
+         "Trainer:",
+         TRAINER_CHOICES,
+         DEFAULT_TRAINER,
+        "Starter trainer template to use",
+    )
+
+
+    trainer_spec = TRAINER_SPECS[trainer]
+
+    compatible_models = filter_compatible_specs(trainer_spec.labels, MODEL_SPECS)
+    compatible_datasets = filter_compatible_specs(trainer_spec.labels, DATASET_SPECS)
+
+    if not compatible_models:
+        raise SystemExit(f"No models are compatible with trainer '{trainer}'.")
+    if not compatible_datasets:
+        raise SystemExit(f"No datasets are compatible with trainer '{trainer}'.")
+
+    model_choices = tuple(compatible_models.keys())
+    dataset_choices = tuple(compatible_datasets.keys())
+
+    model_default = [DEFAULT_MODEL] if DEFAULT_MODEL in model_choices else [model_choices[0]]
+    dataset_default = DEFAULT_DATASET if DEFAULT_DATASET in dataset_choices else dataset_choices[0]
+    
+
     models = _prompt_multi_choice(
         "Model(s):",
         MODEL_CHOICES,
@@ -348,12 +374,7 @@ def run_interactive_mode() -> None:
         DEFAULT_DATASET,
         "Starter dataset template to use",
     )
-    trainer = _prompt_choice(
-        "Trainer:",
-        TRAINER_CHOICES,
-        DEFAULT_TRAINER,
-        "Starter trainer template to use",
-    )
+   
     output_root = _prompt_text("Output directory:", "outputs", "Output directory for generated files \n")
     config = Init(
         project_dir=project_dir,
