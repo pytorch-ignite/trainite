@@ -1,8 +1,9 @@
 import argparse
 from pathlib import Path
 
+from trainite.config.base import ProjectConfig
 from trainite.shared.utils import load_grid_configs
-from trainite.trainers.decoder_trainer import Trainer, ProjectConfig
+from trainite.trainers.decoder_trainer import Trainer
 
 
 def main() -> None:
