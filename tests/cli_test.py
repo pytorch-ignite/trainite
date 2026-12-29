@@ -226,6 +226,11 @@ def test_init_generates_valid_project(models: list[str], dataset: str, trainer: 
         assert generated_config["loss"]["_target_"] == expected_loss_target
         assert not (project_dir / "losses").exists()
 
+        generated_main = (project_dir / "main.py").read_text()
+        assert "from config import ProjectConfig" in generated_main.splitlines()
+        assert "from trainer import Trainer" in generated_main.splitlines()
+        assert "trainite." not in generated_main
+
         # Check if python files are parseable
         python_files = [
             "config.py",
@@ -608,3 +613,48 @@ def test_primary_model_drives_generated_config(tmp_path):
     assert (project_dir / "models/basic_transformer.py").exists()
     assert (project_dir / "models/rope_transformer.py").exists()
     assert "--primary-model basic-transformer" in (project_dir / "README.md").read_text()
+
+
+@pytest.mark.parametrize(
+    "implementation_symbol, expected_import",
+    [
+        ("Trainer", "from trainer import Trainer"),
+        ("CustomTrainer", "from trainer import CustomTrainer as Trainer"),
+    ],
+)
+def test_build_templates_rewrites_main_trainer_import(
+    monkeypatch,
+    implementation_symbol: str,
+    expected_import: str,
+) -> None:
+    real_render_template = init._render_template
+
+    def render_template(path: Path, replacements=()):
+        if path == init.PROJECT_ROOT / "trainite/trainers/custom_trainer.py":
+            return "class CustomTrainer:\n    pass\n"
+        return real_render_template(path, replacements)
+
+    monkeypatch.setattr(init, "_render_template", render_template)
+    trainer_spec = TRAINER_SPECS[DEFAULT_TRAINER].model_copy(
+        update={
+            "implementation_path": Path("trainite/trainers/custom_trainer.py"),
+            "implementation_symbol": implementation_symbol,
+        }
+    )
+    dataset_spec = DATASET_SPECS[DEFAULT_DATASET]
+    preprocessor_spec = (
+        PREPROCESSOR_SPECS[dataset_spec.preprocessor_spec_name] if dataset_spec.preprocessor_spec_name else None
+    )
+
+    templates, _ = init._build_templates(
+        [MODEL_SPECS[DEFAULT_MODEL]],
+        dataset_spec,
+        trainer_spec,
+        preprocessor_spec,
+        "demo",
+    )
+
+    main_py = templates["main.py"]
+    assert "from config import ProjectConfig" in main_py.splitlines()
+    assert expected_import in main_py.splitlines()
+    assert "trainite." not in main_py

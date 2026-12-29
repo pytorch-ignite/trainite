@@ -27,7 +27,7 @@ class TransformConfig(BaseModel):
 
 
 class OutputConfig(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     root: str
     run_name: str
 
@@ -67,21 +67,21 @@ class DataLoaderConfig(BaseModel):
 
 
 class SplitConfig(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     dataset: DatasetConfig
     transform: TransformConfig | None = None
     dataloader: DataLoaderConfig = Field(default_factory=DataLoaderConfig)
 
 
 class DataConfigBase(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     train: SplitConfig
     val: SplitConfig
     test: SplitConfig | None = None
 
 
 class DataWithAutoSplit(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     dataset: DatasetConfig
     transform: TransformConfig | None = None
     dataloader: DataLoaderConfig = Field(default_factory=DataLoaderConfig)
@@ -90,7 +90,7 @@ class DataWithAutoSplit(BaseModel):
 
 
 class ProjectConfig(BaseModel):
-    model_config = ConfigDict(validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
     project_name: str
     preprocessor: PreprocessorConfig
     model: ModelConfig

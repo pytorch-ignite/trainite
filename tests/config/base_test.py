@@ -159,3 +159,92 @@ def test_trainer_config_default_collate():
 def test_base_configs_require_target(cfg_cls):
     with pytest.raises(ValidationError, match="Field required"):
         cfg_cls()
+
+
+@pytest.mark.parametrize(
+    "cfg_cls, valid_fields",
+    [
+        (
+            OutputConfig,
+            {"root": "out", "run_name": "run"},
+        ),
+        (
+            SplitConfig,
+            {"dataset": {"_target_": "dataset.train"}},
+        ),
+        (
+            DataConfigBase,
+            {
+                "train": {"dataset": {"_target_": "dataset.train"}},
+                "val": {"dataset": {"_target_": "dataset.val"}},
+            },
+        ),
+        (
+            DataWithAutoSplit,
+            {
+                "dataset": {"_target_": "dataset.all"},
+                "val_ratio": 0.1,
+            },
+        ),
+        (
+            ProjectConfig,
+            {
+                "project_name": "test",
+                "preprocessor": {"_target_": "a.B"},
+                "model": {"_target_": "a.C"},
+                "loss": {"_target_": "a.L"},
+                "output": {"root": "out", "run_name": "run"},
+                "data": {"dataset": {"_target_": "a.D"}},
+            },
+        ),
+    ],
+)
+def test_configs_reject_extra_fields(cfg_cls, valid_fields):
+    cfg_cls.model_validate(valid_fields)
+
+    with pytest.raises(
+        ValidationError,
+        match="Extra inputs are not permitted",
+    ):
+        cfg_cls.model_validate({**valid_fields, "extra_field": "not_allowed"})
+
+
+def test_nested_configs_preserve_extra_fields():
+    extra = {"extra_field": "allowed"}
+    split = {
+        "dataset": {"_target_": "a.D", **extra},
+        "transform": {"_target_": "a.T", **extra},
+        "dataloader": extra,
+    }
+    config = ProjectConfig.model_validate(
+        {
+            "project_name": "test",
+            "preprocessor": {"_target_": "a.B", **extra},
+            "model": {"_target_": "a.C", **extra},
+            "loss": {"_target_": "a.L", **extra},
+            "optimizer": extra,
+            "trainer": {**extra, "collate_fn": {"_target_": "a.F", **extra}},
+            "output": {"root": "out", "run_name": "run"},
+            "data": split,
+        }
+    )
+
+    assert isinstance(config.data, DataWithAutoSplit)
+    assert config.preprocessor.model_extra == extra
+    assert config.model.model_extra == extra
+    assert config.loss.model_extra == extra
+    assert config.optimizer.model_extra == extra
+    assert config.trainer.model_extra == extra
+    assert config.trainer.collate_fn is not None
+    assert config.trainer.collate_fn.model_extra == extra
+    assert config.data.dataset.model_extra == extra
+    assert config.data.transform is not None
+    assert config.data.transform.model_extra == extra
+    assert config.data.dataloader.model_extra == extra
+
+    data = DataConfigBase.model_validate({"train": split, "val": split})
+    assert data.train.dataset.model_extra == extra
+    assert data.train.transform is not None
+    assert data.train.transform.model_extra == extra
+    assert data.train.dataloader.model_extra == extra
+    assert data.val.dataset.model_extra == extra
