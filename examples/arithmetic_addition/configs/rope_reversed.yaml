@@ -12,7 +12,7 @@ model:
   max_seq_len: 128
 optimizer:
   _target_: torch.optim.AdamW
-  lr: 0.001
+  lr: 0.0003
 loss:
   _target_: trainer.CausalLMCrossEntropyLoss
   ignore_index: -100
@@ -30,7 +30,7 @@ data:
     _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
     ignore_index: -100
   dataloader:
-    batch_size: 128
+    batch_size: 256
     shuffle: true
     num_workers: 2
   val_ratio: 0.1
@@ -48,19 +48,19 @@ data:
       _target_: dataset_impl.arithmetic_addition.PromptCompletionTransform
       ignore_index: -100
     dataloader:
-      batch_size: 32
+      batch_size: 512
       shuffle: false
       num_workers: 2
 trainer:
-  epochs: 30
+  epochs: 200
   precision: bf16
-  log_every_steps: 50
-  early_stopping_patience: null
+  log_every_steps: 500
+  early_stopping_patience: 5
   grad_clip_norm: 1.0
   collate_fn:
     _target_: trainer.CausalLMCollateFn
     pack: true
-    max_seq_len: 128
+    max_seq_len: 512
   inference_every_epochs: 10
   inference_num_samples: 5
   max_inference_new_tokens: 16
