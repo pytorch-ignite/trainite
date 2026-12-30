@@ -276,8 +276,18 @@ def _build_templates(
     if preprocessor_spec:
         sources[f"preprocessors/{preprocessor_spec.name}.py"] = preprocessor_spec.implementation_path
 
+    trainer_symbol = trainer_spec.implementation_symbol
+    trainer_import = (
+        "from trainer import Trainer"
+        if trainer_symbol == "Trainer"
+        else f"from trainer import {trainer_symbol} as Trainer"
+    )
     rewrites = _module_rewrites(sources)
-    templates = {dest: _render_template(PROJECT_ROOT / src, rewrites) for dest, src in sources.items()}
+    main_rewrites = [("from trainite.trainers.decoder_trainer import Trainer", trainer_import), *rewrites]
+    templates = {
+        dest: _render_template(PROJECT_ROOT / src, main_rewrites if dest == "main.py" else rewrites)
+        for dest, src in sources.items()
+    }
 
     if sky:
         sky_template_path = PROJECT_ROOT / "trainite/templates/integrations/sky.yaml"
